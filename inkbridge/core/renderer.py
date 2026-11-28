@@ -8,7 +8,8 @@ inserted into a PDF on the tablet, and pages deleted there. A page is drawn in l
 3. highlights, then strokes, each pen with its own shape (`pens.py`).
 
 Blank pages are the tablet's screen size (3:4, RM_PAGE_WIDTH_UNITS wide) and grow down and
-sideways to fit ink or text beyond the screen, since notebook pages scroll. EPUBs render their
+sideways to fit ink or text beyond the screen, since notebook pages scroll. PDF pages grow the same
+way when something lies outside them, so no ink is cut off. EPUBs render their
 ink and text on blank pages, because the tablet lays the book out itself. `overlay.py` builds the
 pull pipeline's annotated PDF and page image on top of this.
 """
@@ -30,6 +31,10 @@ log = logging.getLogger(__name__)
 
 # PDF points per .rm unit on blank pages: the reMarkable 2 screen is 226 dpi.
 PT_PER_UNIT = 72 / 226
+# PDF points per .rm unit on PDF pages, whatever the page size or zoom mode: .rm x = 0 is the page's
+# centre and y = 0 its top. Measured on one account's documents, from text highlights (which carry their
+# text, so they can be found in the PDF) on 7 page sizes and from handwriting on two tall pages.
+PDF_PT_PER_UNIT = 72 / 227
 # Room left under (or beside) the content of a page grown to fit it, in .rm units.
 GROW_MARGIN = 60
 # Largest PNG we render, in pixels; taller pages render narrower.
@@ -42,49 +47,13 @@ class PageNotFound(LookupError):
 
 
 class Mapping:
-    """Maps .rm units onto PDF points for one PDF page.
+    """Maps .rm units onto points of an output page, with the .rm origin at (`x0`, `y0`)."""
 
-    "width": the PDF width spans RM width units (tall, zoom-to-width pages).
-    "fit":   the page is best-fit into the RM screen (regular pages).
-    "auto":  "fit" if every point lands inside the page under it, else "width".
-    """
-
-    def __init__(self, page_rect: pymupdf.Rect, ink: PageInk, mode: str = "auto", rm_width: float = RM_WIDTH):
-        w, h = page_rect.width, page_rect.height
-        width_scale = w / rm_width
-        fit_scale = max(w / rm_width, h / (rm_width * RM_HEIGHT / RM_WIDTH))
-        if mode == "auto":
-            mode = "fit" if self._inside(ink, fit_scale, w, h) else "width"
-        self.mode = mode
-        self.scale = fit_scale if mode == "fit" else width_scale
-        self.x0 = w / 2  # .rm x = 0 is the horizontal centre of the page
-
-    @staticmethod
-    def _inside(ink: PageInk, s: float, w: float, h: float) -> bool:
-        xs = [x for st in ink.strokes for x, _ in st.points] + [r[0] for hl in ink.highlights for r in hl.rects]
-        ys = [y for st in ink.strokes for _, y in st.points] + [r[1] for hl in ink.highlights for r in hl.rects]
-        if not xs:
-            return True
-        tol = 0.05
-        return (
-            min(xs) * s + w / 2 >= -tol * w
-            and max(xs) * s + w / 2 <= w * (1 + tol)
-            and min(ys) * s >= -tol * h
-            and max(ys) * s <= h * (1 + tol)
-        )
+    def __init__(self, scale: float, x0: float, y0: float = 0.0):
+        self.scale, self.x0, self.y0 = scale, x0, y0
 
     def pt(self, x: float, y: float) -> pymupdf.Point:
-        return pymupdf.Point(x * self.scale + self.x0, y * self.scale)
-
-
-class FixedMapping:
-    """A fixed scale with .rm x = 0 at `x0`: the mapping of blank pages."""
-
-    def __init__(self, scale: float, x0: float):
-        self.scale, self.x0 = scale, x0
-
-    def pt(self, x: float, y: float) -> pymupdf.Point:
-        return pymupdf.Point(x * self.scale + self.x0, y * self.scale)
+        return pymupdf.Point(x * self.scale + self.x0, y * self.scale + self.y0)
 
 
 @dataclass
@@ -111,20 +80,26 @@ class _Page:
     ink: PageInk
     text: pagetext.TextLayout | None
     blank_half_width: float = 0.0  # .rm units from the centre to an edge, blank pages only
+    grow: tuple[float, float] = (0.0, 0.0)  # points added on each side and above, PDF pages only
 
 
-def _bounds(ink: PageInk, text: pagetext.TextLayout | None) -> tuple[float, float]:
-    """(largest |x|, largest y) of everything on the page, in .rm units."""
+def _bounds(ink: PageInk, text: pagetext.TextLayout | None) -> tuple[float, float, float]:
+    """(largest |x|, smallest y, largest y) of everything on the page, in .rm units."""
     xs = [abs(x) for st in ink.strokes for x, _ in st.points]
     ys = [y for st in ink.strokes for _, y in st.points]
     for hl in ink.highlights:
         for x, y, w, h in hl.rects:
             xs += [abs(x), abs(x + w)]
-            ys.append(y + h)
+            ys += [y, y + h]
     if text is not None:
         xs += [abs(text.x), abs(text.x + text.width)]
         ys.append(text.bottom)
-    return max(xs, default=0.0), max(ys, default=0.0)
+    return max(xs, default=0.0), min(ys, default=0.0), max(ys, default=0.0)
+
+
+def _grow(extent: float, limit: float) -> float:
+    """Points to add beyond `limit` for something reaching `extent` (0 if it stays inside)."""
+    return extent - limit + GROW_MARGIN * PDF_PT_PER_UNIT if extent > limit else 0.0
 
 
 def _anchor(ink: PageInk, text: pagetext.TextLayout | None) -> None:
@@ -135,10 +110,10 @@ def _anchor(ink: PageInk, text: pagetext.TextLayout | None) -> None:
 
 
 class Renderer:
-    """Renders an RmDoc. `mode` and `rm_width` place ink on PDF pages as in `Mapping`."""
+    """Renders an RmDoc. `rm_width` is the width of blank pages, in .rm units."""
 
-    def __init__(self, doc: RmDoc, rm_width: float = RM_WIDTH, mode: str = "auto"):
-        self.doc, self.rm_width, self.mode = doc, rm_width, mode
+    def __init__(self, doc: RmDoc, rm_width: float = RM_WIDTH):
+        self.doc, self.rm_width = doc, rm_width
         self._pdf_bytes = doc.pdf
         self._pdf_sizes: list[tuple[float, float]] = []
         if self._pdf_bytes:
@@ -186,13 +161,17 @@ class Renderer:
                     log.exception("could not parse page", extra={"page_id": page_id, "rm_uuid": self.doc.uuid})
             text = pagetext.layout(ink.text) if ink.text is not None else None
             _anchor(ink, text)
+            max_x, min_y, max_y = _bounds(ink, text)
             if pdf_page is not None:
                 w, h = self._pdf_sizes[pdf_page]
-                info = PageInfo(number, page_id, pdf_page, ink.has_marks, text is not None, None, False, w, h)
-                out.append(_Page(info, ink, text))
+                side = _grow(max_x * PDF_PT_PER_UNIT, w / 2)
+                above = _grow(-min_y * PDF_PT_PER_UNIT, 0)
+                below = _grow(max_y * PDF_PT_PER_UNIT, h)
+                info = PageInfo(number, page_id, pdf_page, ink.has_marks, text is not None, None, False,
+                                w + 2 * side, above + h + below)
+                out.append(_Page(info, ink, text, grow=(side, above)))
                 continue
             template = self._templates.get(page_id) if page_id else None
-            max_x, max_y = _bounds(ink, text)
             half = max(self.rm_width / 2, max_x + GROW_MARGIN if max_x > self.rm_width / 2 else 0)
             height = max(screen_h, max_y + GROW_MARGIN if max_y > screen_h else 0)
             info = PageInfo(number, page_id, None, ink.has_marks, text is not None, template,
@@ -220,12 +199,23 @@ class Renderer:
     def _draw_page(self, out: pymupdf.Document, src: pymupdf.Document | None, p: _Page,
                    ink: bool) -> list[tuple[float, float]]:
         if p.info.pdf_page is not None:
-            out.insert_pdf(src, from_page=p.info.pdf_page, to_page=p.info.pdf_page)
-            page = out[-1]
-            mapping = Mapping(page.rect, p.ink, self.mode, self.rm_width)
+            w, h = self._pdf_sizes[p.info.pdf_page]
+            side, above = p.grow
+            rotation = src[p.info.pdf_page].rotation
+            if (p.info.width, p.info.height) == (w, h) and not rotation:
+                out.insert_pdf(src, from_page=p.info.pdf_page, to_page=p.info.pdf_page)
+                page = out[-1]
+            else:
+                page = out.new_page(width=p.info.width, height=p.info.height)
+                # Drawing on a rotated page uses its unrotated coordinates, and show_pdf_page mixes the two:
+                # turn the page itself instead (`src` is this render's own copy).
+                src[p.info.pdf_page].set_rotation(0)
+                page.show_pdf_page(pymupdf.Rect(side, above, side + w, above + h), src, p.info.pdf_page,
+                                   rotate=-rotation)
+            mapping = Mapping(PDF_PT_PER_UNIT, side + w / 2, above)
         else:
             page = out.new_page(width=p.info.width, height=p.info.height)
-            mapping = FixedMapping(PT_PER_UNIT, p.blank_half_width * PT_PER_UNIT)
+            mapping = Mapping(PT_PER_UNIT, p.blank_half_width * PT_PER_UNIT)
             templates.draw(page, p.info.template, PT_PER_UNIT)
         extents = []
         if p.text is not None:

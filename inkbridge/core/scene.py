@@ -16,7 +16,7 @@ from rmscene import read_tree
 from rmscene import scene_items as si
 from rmscene.tagged_block_common import CrdtId
 
-# Screen size in .rm units on a reMarkable 2 (RM_PAGE_WIDTH_UNITS overrides the width; 3:4).
+# Screen size in .rm units on a reMarkable 2 (RM_PAGE_WIDTH_UNITS overrides the width of blank pages; 3:4).
 RM_WIDTH = 1404
 RM_HEIGHT = 1872
 

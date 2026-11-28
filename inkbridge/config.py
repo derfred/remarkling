@@ -20,8 +20,8 @@ class Settings:
         default_factory=lambda: _env("RM_AUTH_HOST", "https://webapp-prod.cloud.remarkable.engineering")
     )
     rm_sync_host: str = field(default_factory=lambda: _env("RM_SYNC_HOST", "https://internal.cloud.remarkable.com"))
-    # Width of a page in .rm coordinate units; strokes are mapped onto the PDF width with it.
-    # 1404 on reMarkable 2; calibrate on the Paper Pro during M0.
+    # Width of a blank page in .rm units: 1404 on reMarkable 2, 1620 on the Paper Pro. Ink on PDF
+    # pages does not depend on it (renderer.PDF_PT_PER_UNIT).
     rm_page_width_units: float = field(default_factory=lambda: float(_env("RM_PAGE_WIDTH_UNITS", "1404")))
     inbox_folder: str = field(default_factory=lambda: _env("RM_INBOX", "Inbox"))
     outbox_folder: str = field(default_factory=lambda: _env("RM_OUTBOX", "Outbox"))

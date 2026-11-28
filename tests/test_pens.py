@@ -2,7 +2,7 @@ import pymupdf
 from rmscene import scene_items as si
 
 from inkbridge.core.pens import MIN_WIDTH, draw_stroke, runs
-from inkbridge.core.renderer import FixedMapping
+from inkbridge.core.renderer import Mapping
 from inkbridge.core.scene import parse_page
 from rmfixtures import line, rm_page
 
@@ -52,11 +52,11 @@ def test_draw_stroke_reports_its_extent():
     doc = pymupdf.open()
     page = doc.new_page(width=200, height=200)
     shape = page.new_shape()
-    top, bottom = draw_stroke(shape, stroke(points=[(0, 100), (50, 300)], width=8), FixedMapping(0.5, 100))
+    top, bottom = draw_stroke(shape, stroke(points=[(0, 100), (50, 300)], width=8), Mapping(0.5, 100))
     shape.commit()
     assert top < 50 < 150 < bottom and page.get_drawings()
     # A dot (one point) is a filled circle.
     shape = page.new_shape()
-    draw_stroke(shape, stroke(points=[(0, 10)], width=8), FixedMapping(0.5, 100))
+    draw_stroke(shape, stroke(points=[(0, 10)], width=8), Mapping(0.5, 100))
     shape.commit()
     assert any(d["fill"] for d in page.get_drawings())

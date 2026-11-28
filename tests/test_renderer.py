@@ -6,7 +6,7 @@ import pymupdf
 import pytest
 from PIL import Image
 
-from inkbridge.core.renderer import PT_PER_UNIT, PageNotFound, Renderer
+from inkbridge.core.renderer import PDF_PT_PER_UNIT, PT_PER_UNIT, PageNotFound, Renderer
 from inkbridge.core.rmdoc import RmDoc
 from rmfixtures import line, notebook, rm_page, rmdoc, sample_pdf
 
@@ -69,6 +69,59 @@ def test_pdf_with_a_page_inserted_on_the_tablet():
     out = pymupdf.open(stream=r.pdf(), filetype="pdf")
     assert [out[i].get_text().strip() for i in range(3)] == ["Original page 1", "", "Original page 2"]
     assert out[1].get_drawings() and out[2].get_drawings() and not out[0].get_drawings()
+
+
+def drawn_at(page) -> pymupdf.Rect:
+    """Bounds of the strokes drawn on a page."""
+    pts = [p for d in page.get_drawings() for item in d["items"] for p in item[1:] if isinstance(p, pymupdf.Point)]
+    return pymupdf.Rect(min(p.x for p in pts), min(p.y for p in pts), max(p.x for p in pts), max(p.y for p in pts))
+
+
+def blank_pdf(width: float, height: float) -> bytes:
+    pdf = pymupdf.open()
+    pdf.new_page(width=width, height=height).insert_text((50, 100), "Original")
+    return pdf.tobytes()
+
+
+@pytest.mark.parametrize("size", [(397, 636), (510, 12947), (595, 842), (612, 792), (1404, 1872)])
+@pytest.mark.parametrize("rm_width", [1404, 1620])
+def test_ink_on_a_pdf_page_has_one_scale_at_any_page_size(size, rm_width):
+    w, h = size
+    doc = rmdoc(blank_pdf(w, h), [rm_page([line([(-300, 200), (400, 1500)])])])
+    out = pymupdf.open(stream=Renderer(doc, rm_width).pdf(), filetype="pdf")
+    assert (out[0].rect.width, out[0].rect.height) == pytest.approx(size)
+    k = 72 / 227
+    assert tuple(drawn_at(out[0])) == pytest.approx((w / 2 - 300 * k, 200 * k, w / 2 + 400 * k, 1500 * k), abs=0.1)
+
+
+def test_ink_at_the_bottom_of_a_tall_page_stays_on_it():
+    # Real extents: the last stroke of a 510 x 12947 pt page was at y = 40657, x reached +799.
+    doc = rmdoc(blank_pdf(510, 12947), [rm_page([line([(-762, 40600), (799, 40657)])])])
+    r = Renderer(doc)
+    assert (r.pages[0].width, r.pages[0].height) == (510, 12947)
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_pdf_page_grows_to_fit_ink_outside_it(rotation):
+    pdf = pymupdf.open()
+    pdf.new_page(width=500, height=700).insert_text((50, 100), "Original")
+    pdf[0].set_rotation(rotation)
+    w, h = pdf[0].rect.width, pdf[0].rect.height
+    (where,) = pdf[0].search_for("Original")  # unrotated coordinates
+    where = where * pdf[0].rotation_matrix
+    k = PDF_PT_PER_UNIT
+    doc = rmdoc(pdf.tobytes(), [rm_page([line([(-1500, -200), (1500, 3000)])])])
+    r = Renderer(doc)
+    side, above = (1500 + 60) * k - w / 2, (200 + 60) * k
+    assert r.pages[0].width == pytest.approx(w + 2 * side)
+    assert r.pages[0].height == pytest.approx(above + (3000 + 60) * k)
+    for ink in (True, False):  # the text PDF has to line up with the annotated one
+        out = pymupdf.open(stream=r.pdf(ink=ink), filetype="pdf")
+        assert (out[0].rect.width, out[0].rect.height) == pytest.approx((r.pages[0].width, r.pages[0].height))
+        (found,) = out[0].search_for("Original")
+        assert (found.x0, found.y0) == pytest.approx((where.x0 + side, where.y0 + above), abs=1)
+        if ink:
+            assert out[0].rect.contains(drawn_at(out[0]))
 
 
 def test_pdf_never_opened_on_the_tablet_renders_as_is():

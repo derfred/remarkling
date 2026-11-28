@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import pymupdf
 from PIL import Image
 
-from .renderer import Mapping, Renderer  # noqa: F401  (Mapping: re-exported for callers and tests)
+from .renderer import Renderer
 from .scene import COLOR_NAMES, COLORS, RM_HEIGHT, RM_WIDTH, Highlight, PageInk, Stroke, parse_page  # noqa: F401
 from .rmdoc import RmDoc
 
@@ -51,8 +51,8 @@ def _merge(bands: list[tuple[int, int]], gap: int = 0) -> list[tuple[int, int]]:
     return [(a, b) for a, b in out]
 
 
-def overlay(doc: RmDoc, mode: str = "auto", rm_width: float = RM_WIDTH) -> OverlayResult:
-    renderer = Renderer(doc, rm_width, mode)
+def overlay(doc: RmDoc, rm_width: float = RM_WIDTH) -> OverlayResult:
+    renderer = Renderer(doc, rm_width)
     if not renderer.pages:
         raise ValueError(f"{doc.uuid} has no pages")
     pdf, extents = renderer.render(ink=True)
