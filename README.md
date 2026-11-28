@@ -35,8 +35,8 @@ call). A doc deleted or trashed on the tablet stops being tracked; `remove_docum
 ```
 inkbridge/
   core/
-    sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), type detection
-    render.py      # HTML/MD/URL -> tall PDF (Playwright), split at h2 over 5,000 mm, stamp /InkBridgeId
+    sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), push options, type detection
+    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, stamp /InkBridgeId
     cloud.py       # reMarkable cloud client (sync15 blob API, notifications websocket)
     rmdoc.py       # a document's files (.rmdoc contents): metadata, content, PDF, page .rm
     scene.py       # .rm (v6) page -> strokes with per-point pen data, highlights, typed text (rmscene)
@@ -336,12 +336,11 @@ Add `https://<host>/mcp` as a custom connector in claude.ai, with whatever crede
 proxy asks for on `/mcp` (see Access control).
 The tablet works best with one tall scrolling page, which the server renders from markdown or
 HTML; a PDF keeps its own pages. So the server instructions tell Claude to send the source, never a
-PDF made from it: text it wrote as markdown, an artifact as its HTML (read with its own artifact
-tools; the server can't fetch private artifacts), a Claude Docs doc as its `markdown` export. A
-PDF goes only when a PDF is all there is. (A Claude Docs doc read as an artifact is a viewer that
-renders the doc in the browser; its `html` export is a bare fragment without CSS, which renders
-with the browser's defaults: tables without borders. The `markdown` export gets the server's
-stylesheet.)
+PDF made from it: markdown or HTML it holds, or a file on disk through `create_upload`. A PDF goes
+only when a PDF is all there is. The instructions are kept to routing; what each option does is in
+the tool that takes it. They name no other service: getting content out of one (a Claude Docs doc,
+say) is that service's business. (For a Claude Docs doc, its `markdown` export works best: the
+`html` export is a bare fragment without CSS.)
 
 Anything big goes around the model instead of through it: a `push_document` argument passes
 through Claude's output, which fails long before a large document is done. An agent with a shell
@@ -371,22 +370,69 @@ in `InkBridge.push_document`, synchronously, within the request:
 1. **Source** (`core/sources.py`): the content as one of `markdown`, `html`, `url`, `pdf` or `rmdoc`,
    declared or detected from the bytes (`%PDF-`; a zip with `.metadata` and `.content`), then the
    content type and file name.
-2. **Title**: the one given, else the content's own (the first `#` heading; `<title>`, then
+2. **Options**: `ready_selector` (markdown, HTML, URLs) and `layout` (PDFs). Each applies to some
+   kinds only, and one given for another kind is refused rather than ignored.
+3. **Title**: the one given, else the content's own (the first `#` heading; `<title>`, then
    `<h1>`; the PDF's title; the URL's host and last path segment; the `.rmdoc`'s name), else the
    file name, else "Untitled". An old ` · rm-…` suffix is dropped, so a re-pushed export is not named
    after its old ID.
-3. **Prepare**, the one step per kind: render markdown, HTML and URLs to tall pages (split at h2 when
-   very long; `ready_selector` applies only here); add a footer to a PDF; carry over an `.rmdoc`'s
-   files. Every part's PDF is stamped with its doc ID.
-4. **Record** each part as `pushing`, **upload** it to `/Inbox`, mark it `pushed`. Cloud requests are
+4. **Prepare**, the one step per kind: render markdown, HTML and URLs to one doc of tall pages (see
+   below); add a footer to a PDF, joining its pages first with `layout="tall"`; carry over an
+   `.rmdoc`'s files. Every part's PDF is stamped with its doc ID.
+5. **Record** each part as `pushing`, **upload** it to `/Inbox`, mark it `pushed`. Cloud requests are
    retried on network errors and 5xx. If an upload still fails, the parts already on the tablet are
    trashed and the records dropped, so a retry starts clean.
 
-The answer is always `{doc_id, title, tablet_paths}`; a split doc's parts share the `doc_id`. Errors
-are the same for every route and kind: 415 for a file that is not the kind it was sent as, 400 for
-one that is but cannot be used (or a `ready_selector` for a PDF), 413 for one over `UPLOAD_MAX_MB`,
+The answer is always `{doc_id, title, tablet_paths, layout}`: `layout` says how the pages came out
+(see below), `null` for an `.rmdoc`. Errors are the same for every route and kind: 415 for a file
+that is not the kind it was sent as, 400 for one that is but cannot be used (or an option for a kind
+it does not apply to, such as a `ready_selector` for a PDF), 413 for one over `UPLOAD_MAX_MB`,
 502 when the reMarkable cloud failed (worth a retry). An upload URL also answers 410 once expired
 and 409 while its push is running.
+
+### Long rendered content: more tall pages, and where they break
+
+Markdown, HTML and URLs render to one tall page up to 5,000 mm (a PDF page can be at most 200 in).
+Longer content continues on more tall pages **of the same PDF**, so it stays one doc on the tablet
+under one doc ID. Each page that starts or ends at a cut gets a 12 mm margin there. Where to cut
+(`render.plan_pages`), from what the page carries:
+
+| in the HTML | effect |
+|---|---|
+| `break-before: page` / `break-after: page` (CSS), or `data-break="page"` | always a new page here, even when the content is short: an answer key, an appendix |
+| `data-break="prefer"` | the best place to continue a long text |
+| `h2`, then `h3` | the next best, in that order |
+| a gap between top-level blocks | the fallback, so a cut never falls through a line of text |
+| `break-inside: avoid`, and every `img`, `svg`, `figure`, `pre`, `tr` | never cut through (unless the block alone is taller than a page) |
+
+A page that has to be cut is cut at the best kind of mark in its second half, the lowest one of that
+kind (a `prefer` early on the page does not beat an `h2` near the limit); failing that, at the best
+mark anywhere on it; failing that, at the limit. The push response's `layout` reports the pages and
+each cut, e.g. `{"layout": "tall", "pages": 2, "cuts": [{"at_mm": 4120, "by": "prefer"}]}`.
+Docs pushed before this were split into separate docs (`rm-xxxxxx.1`, `.2`); those still pull by
+their base ID.
+
+### Joining a PDF's pages (`layout="tall"`)
+
+A PDF that only exists as a PDF can still go as one tall page: `push_document(..., layout="tall")`,
+`create_upload(..., layout="tall")` (kept with the upload grant), `POST /push` with a
+`layout=tall` form field, or `inkbridge push file.pdf --layout tall`. It is opt-in and never
+applied unasked (`core/joinpdf.py`):
+
+- Each page is cropped to what it paints, ignoring full-page backgrounds, and the crops are stacked
+  on one page as vectors, so text stays text. Blank pages are dropped. Over 14,000 pt (PDF's limit
+  is 14,400) the result continues on a second tall page.
+- Running headers and footers are cut: a line in the top or bottom 12 % of at least 60 % of the
+  pages, at the same height, with numbers masked ("Page 2 of 9"). From three pages up; a title
+  that repeats the header's words lower down is kept.
+- The pages are kept as they are, with the reason in the response's `layout`, when they differ in
+  width, are rotated, or more than a fifth of them paint something without a text layer (a scan).
+
+Meant for one flowing text cut into pages by an export or a print: browser "Save as PDF", Word or
+Docs exports. Not for slides, scans, forms or papers whose pages stand on their own; the server
+can't tell those apart reliably, which is why the agent decides. A table split across a page break
+stays split: the gap below its first half remains, and a header row the export repeated appears
+again. For a Claude Docs doc the `markdown` export is still the better path.
 
 The round trip needs no folder moves: Claude keeps the doc ID from `push_document`, the user
 annotates the doc wherever it is, and when they say so Claude calls `pull_document(doc_id)`, which

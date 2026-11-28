@@ -4,6 +4,7 @@ import time
 import pytest
 
 from inkbridge import uploads
+from inkbridge.core.sources import Options
 from inkbridge.core.store import SQLiteStore
 from inkbridge.uploads import UploadError, Uploads, token_hash
 
@@ -14,10 +15,10 @@ def grants(tmp_path):
 
 
 def test_grant_round_trip_single_use_and_release(grants):
-    token, grant = grants.create("Spec", "markdown", "#ready")
+    token, grant = grants.create("Spec", "markdown", Options(ready_selector="#ready"))
     claimed = grants.claim(token)
     assert claimed == grant
-    assert (claimed.title, claimed.kind, claimed.ready_selector) == ("Spec", "markdown", "#ready")
+    assert (claimed.title, claimed.kind, claimed.options) == ("Spec", "markdown", Options(ready_selector="#ready"))
     with pytest.raises(UploadError) as e:
         grants.claim(token)
     assert e.value.status == 409 and "still being pushed" in str(e.value)
@@ -47,13 +48,26 @@ def test_the_result_outlives_the_expiry(grants, monkeypatch):
     assert grants.claim(token).result == {"doc_id": "rm-aaaaaa"}
 
 
-def test_title_is_optional_and_ready_selector_needs_a_rendered_kind(grants):
+def test_title_is_optional_and_options_need_a_kind_they_apply_to(grants):
     token, _ = grants.create(None, "rmdoc")
-    assert grants.claim(token).title == ""
+    claimed = grants.claim(token)
+    assert claimed.title == "" and claimed.options == Options()
     for kind in ("pdf", "rmdoc"):
-        with pytest.raises(ValueError, match="does not apply"):
-            grants.create("x", kind, "#ready")
-    grants.create("x", "html", "#ready")
+        with pytest.raises(ValueError, match="ready_selector does not apply"):
+            grants.create("x", kind, Options(ready_selector="#ready"))
+    for kind in ("markdown", "html", "rmdoc"):
+        with pytest.raises(ValueError, match="layout does not apply"):
+            grants.create("x", kind, Options(layout="tall"))
+    grants.create("x", "html", Options(ready_selector="#ready"))
+    token, _ = grants.create("x", "pdf", Options(layout="tall"))
+    assert grants.claim(token).options.layout == "tall"
+
+
+def test_grants_from_before_options_keep_their_ready_selector(grants):
+    grants.store._execute(
+        "INSERT INTO uploads (token_hash, title, kind, ready_selector, created_at, expires_at) "
+        "VALUES (?, 'Old', 'html', '#ready', ?, ?)", (token_hash("old"), time.time(), time.time() + 60))
+    assert grants.claim("old").options == Options(ready_selector="#ready")
 
 
 def test_only_the_token_hash_is_stored(grants):

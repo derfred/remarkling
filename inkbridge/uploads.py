@@ -3,7 +3,7 @@
 An agent with a shell asks for one over MCP (`create_upload`) and sends the file with
 `curl -T file.pdf <url>`, so large files never pass through the model's context. The URL is the
 credential: its token is a random secret, and the store keeps only the token's SHA-256 with the
-grant (title, kind, expiry). Claiming a grant is one conditional UPDATE, so a URL pushes once,
+grant (title, kind, push options, expiry). Claiming a grant is one conditional UPDATE, so a URL pushes once,
 across the server and poller containers and across restarts, and expires after UPLOAD_TTL_S.
 
 A grant is created, then claimed by an upload, then done (it holds the push's result) or, if the
@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .core.sources import CLASSES, KINDS
+from .core.sources import CLASSES, KINDS, Options
 
 if TYPE_CHECKING:
     from .core.store import Store
@@ -42,7 +42,7 @@ class UploadError(Exception):
 class Grant:
     title: str  # "" for none: the title then comes from the content
     kind: str  # pdf | html | markdown | rmdoc, declared by create_upload
-    ready_selector: str | None
+    options: Options
     expires: float
     token_hash: str
     result: dict[str, Any] | None = None  # set once done: what the upload returned
@@ -57,17 +57,19 @@ class Uploads:
         self.store = store
         self.ttl_s = ttl_s
 
-    def create(self, title: str | None, kind: str = "pdf", ready_selector: str | None = None) -> tuple[str, Grant]:
+    def create(self, title: str | None, kind: str = "pdf", options: Options | None = None) -> tuple[str, Grant]:
+        """A grant for one file of `kind`, pushed with `options`. A ValueError (a PushError for
+        options) if the options do not apply to the kind."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
-        if ready_selector and not CLASSES[kind].takes_ready_selector:
-            raise ValueError(f"ready_selector does not apply to kind {kind!r}: it waits for a page to render")
+        options = options or Options()
+        options.check(CLASSES[kind])
         title = (title or "").strip()
         token = secrets.token_urlsafe(24)
         t = time.time()
-        grant = Grant(title, kind, ready_selector or None, t + self.ttl_s, token_hash(token))
+        grant = Grant(title, kind, options, t + self.ttl_s, token_hash(token))
         self.store.upload_prune(t - KEEP_S)
-        self.store.upload_create(grant.token_hash, title, kind, grant.ready_selector, t, grant.expires)
+        self.store.upload_create(grant.token_hash, title, kind, options.to_json(), t, grant.expires)
         return token, grant
 
     def claim(self, token: str) -> Grant:
@@ -79,7 +81,10 @@ class Uploads:
         row = self.store.upload_get(h)
         if row is None:
             raise UploadError(403, "invalid upload URL")
-        grant = Grant(row["title"], row["kind"], row["ready_selector"], row["expires_at"], h,
+        # Grants made before options were kept hold only a ready_selector.
+        options = (Options.from_json(row["options"]) if row.get("options")
+                   else Options(ready_selector=row["ready_selector"]))
+        grant = Grant(row["title"], row["kind"], options, row["expires_at"], h,
                       json.loads(row["result"]) if row.get("result") else None)
         if claimed or grant.result is not None:
             return grant

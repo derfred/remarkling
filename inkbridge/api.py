@@ -174,9 +174,12 @@ def create_app() -> FastAPI:
         file: UploadFile | None = File(None),
         url: str | None = Form(None),
         title: str | None = Form(None),
+        ready_selector: str | None = Form(None),
+        layout: str = Form("pages"),
     ):
         """A file (PDF, HTML, Markdown or .rmdoc, told apart by its bytes, type and name) or a url.
-        Returns {doc_id, title, tablet_paths}, as every push does."""
+        ready_selector (rendered kinds) and layout (PDFs) as for push_document; refused (400) for
+        kinds they do not apply to. Returns {doc_id, title, tablet_paths, layout}, as every push does."""
         if file is None and not url:
             raise HTTPException(400, "send a file or a url")
         try:
@@ -192,7 +195,8 @@ def create_app() -> FastAPI:
                     "default_title": PurePath(file.filename or "").stem,
                     "source_ref": file.filename,
                 }
-            result = await get_bridge().push_document(title, **kw)
+            options = sources.Options(ready_selector=ready_selector or None, layout=layout)
+            result = await get_bridge().push_document(title, options=options, **kw)
         except Exception as e:
             _raise_http(e)
         return asdict(result)
@@ -218,7 +222,7 @@ def create_app() -> FastAPI:
                     raise UploadError(413, f"upload larger than {get_settings().upload_max_mb} MB")
             source = sources.from_bytes(bytes(body), grant.kind)
             result = await get_bridge().push_document(
-                grant.title, source=source, ready_selector=grant.ready_selector, source_ref="upload",
+                grant.title, source=source, options=grant.options, source_ref="upload",
             )
         except BaseException as e:
             uploads.release(grant)  # nothing is left on the tablet: a failed push undoes itself

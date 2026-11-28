@@ -22,7 +22,8 @@ async def _push(args) -> None:
     bridge = get_bridge()
     try:
         if args.source.startswith(("http://", "https://")):
-            result = await bridge.push_document(args.title, url=args.source, ready_selector=args.ready_selector)
+            options = sources.Options(ready_selector=args.ready_selector, layout=args.layout)
+            result = await bridge.push_document(args.title, url=args.source, options=options)
         else:
             path = Path(args.source)
             data = path.read_bytes()
@@ -30,9 +31,10 @@ async def _push(args) -> None:
                 source = sources.from_bytes(data, filename=path.name)
             except sources.WrongKind:
                 source = sources.from_bytes(data, "html")  # other text files are taken as HTML
+            options = sources.Options(
+                ready_selector=args.ready_selector if "ready_selector" in source.takes else None, layout=args.layout)
             result = await bridge.push_document(
-                args.title, source=source, ready_selector=args.ready_selector if source.takes_ready_selector else None,
-                default_title=path.stem, source_ref=str(path),
+                args.title, source=source, options=options, default_title=path.stem, source_ref=str(path),
             )
         print(json.dumps(asdict(result), indent=2))
     finally:
@@ -100,6 +102,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("source", help="HTML, Markdown or PDF file, or an http(s) URL")
     p.add_argument("--title")
     p.add_argument("--ready-selector")
+    p.add_argument("--layout", choices=["pages", "tall"], default="pages",
+                   help="PDFs: keep their pages, or join them into tall pages (see README)")
     p.set_defaults(func=_push)
 
     p = sub.add_parser("pull", help="fetch a pushed doc's annotations from wherever it is on the tablet")

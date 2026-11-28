@@ -4,7 +4,7 @@ from inkbridge.config import Settings
 from inkbridge.core import pipeline
 from inkbridge.core import sources
 from inkbridge.core.pipeline import InkBridge
-from inkbridge.core.sources import PushError, WrongKind
+from inkbridge.core.sources import Options, PushError, WrongKind
 from inkbridge.core.store import SQLiteStore
 from fakes import FakeInterpreter, MemoryTransport
 from rmfixtures import line, rm_page, sample_pdf
@@ -374,6 +374,20 @@ async def test_interpretation_result_is_dropped_if_the_doc_was_pulled_again(brid
     await bridge.drain()
 
 
+async def test_push_pdf_with_layout_tall_joins_its_pages(bridge):
+    from test_joinpdf import paged_pdf
+
+    pushed = await bridge.push_document("Export", pdf=paged_pdf(4))
+    assert pushed.layout == {"layout": "pages"}
+    tall = await bridge.push_document("Export", pdf=paged_pdf(4), options=Options(layout="tall"))
+    assert tall.layout["layout"] == "tall" and tall.layout["joined"] == 4
+    import pymupdf
+    with pymupdf.open(bridge.store.get(tall.doc_id).path / "original.pdf") as d:
+        assert d.page_count == 1  # what went to the tablet, and what ink is drawn over later
+    with pytest.raises(PushError, match="layout must be"):
+        await bridge.push_document("x", pdf=paged_pdf(2), options=Options(layout="wide"))
+
+
 async def test_push_rmdoc_keeps_pages_and_ink_as_the_baseline(bridge):
     from rmfixtures import notebook
 
@@ -422,15 +436,18 @@ async def test_rmdoc_without_a_title_keeps_its_name_but_not_its_old_id(bridge):
     assert copy.title == "Spec" and copy.tablet_paths == [f"/Inbox/Spec · {copy.doc_id}"]
 
 
-async def test_ready_selector_is_refused_where_nothing_renders(bridge):
-    with pytest.raises(PushError, match="ready_selector"):
-        await bridge.push_document("x", pdf=sample_pdf(), ready_selector="#done")
+async def test_options_are_refused_for_kinds_they_do_not_apply_to(bridge):
+    with pytest.raises(PushError, match="ready_selector does not apply to pdf"):
+        await bridge.push_document("x", pdf=sample_pdf(), options=Options(ready_selector="#done"))
+    with pytest.raises(PushError, match="layout does not apply to markdown"):
+        await bridge.push_document("x", markdown="# x", options=Options(layout="tall"))
+    assert bridge.store._fetch("SELECT * FROM docs") == []
 
 
 class TwoParts(sources.Source):
     kind = "pdf"
 
-    async def prepare(self, base_id, title, *, ready_selector, settings):
+    async def prepare(self, base_id, title, *, options, settings):
         from inkbridge.core.cloud import pdf_files
 
         pdf = sample_pdf()
@@ -474,25 +491,28 @@ async def test_push_rmdoc_refuses_other_files(bridge):
 
 
 async def test_rendered_kinds_share_the_pipeline(bridge, monkeypatch):
-    """Markdown, HTML and URLs render through the same steps; the renderer is stubbed (no browser)."""
+    """Markdown, HTML and URLs render through the same steps, to one doc however many pages it has;
+    the renderer is stubbed (no browser)."""
     from inkbridge.core import render
+    from test_joinpdf import paged_pdf
 
     calls = []
 
     async def fake_render(base_id, title, *, html=None, url=None, ready_selector=None):
         calls.append((title, html, url, ready_selector))
-        return [render.RenderedPart(f"{base_id}.{i}", render.stamp_id(sample_pdf(), f"{base_id}.{i}"), i, 2)
-                for i in (1, 2)]
+        cuts = [render.Cut(1000.0, "page"), render.Cut(19000.0, "h2")]
+        return render.stamp_id(paged_pdf(3), base_id, title), cuts
 
-    monkeypatch.setattr(render, "render_tall_pdfs", fake_render)
-    md = await bridge.push_document(None, markdown="# The Plan\n\n## One\n\n## Two", ready_selector="#ok")
-    assert md.title == "The Plan"
-    assert md.tablet_paths == [f"/Inbox/The Plan ({i}/2) · {md.doc_id}.{i}" for i in (1, 2)]
+    monkeypatch.setattr(render, "render_tall_pdf", fake_render)
+    md = await bridge.push_document(None, markdown="# The Plan\n\n## One\n\n## Two", options=Options(ready_selector="#ok"))
+    assert md.title == "The Plan" and md.tablet_paths == [f"/Inbox/The Plan · {md.doc_id}"]
+    assert md.layout == {"layout": "tall", "pages": 3,
+                         "cuts": [{"at_mm": 265, "by": "page"}, {"at_mm": 5027, "by": "h2"}]}
     assert calls[0][0] == "The Plan" and "<h1>The Plan</h1>" in calls[0][1] and calls[0][3] == "#ok"
-    assert [d.source_kind for d in bridge.store.parts(md.doc_id)] == ["markdown", "markdown"]
+    assert [d.source_kind for d in bridge.store.parts(md.doc_id)] == ["markdown"]
 
     html = await bridge.push_document("", html="<title>Page</title><p>x</p>", source_kind="artifact")
-    assert html.title == "Page" and bridge.store.get(f"{html.doc_id}.1").source_kind == "artifact"
+    assert html.title == "Page" and bridge.store.get(html.doc_id).source_kind == "artifact"
     url = await bridge.push_document(None, url="https://example.com/spec")
-    doc = bridge.store.get(f"{url.doc_id}.2")
+    doc = bridge.store.get(url.doc_id)
     assert url.title == "example.com spec" and (doc.source_kind, doc.source_ref) == ("url", "https://example.com/spec")

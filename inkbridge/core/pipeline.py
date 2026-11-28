@@ -26,7 +26,7 @@ from .overlay import overlay
 from .store import Doc, Store, now, open_store
 from .cloud import CloudTransport, RemoteDoc
 from .rmdoc import RmDoc
-from .sources import PushError, Source
+from .sources import Options, Source
 from .trilium import Trilium
 
 log = logging.getLogger(__name__)
@@ -39,6 +39,7 @@ class PushResult:
     doc_id: str  # the ID for every later call; a split doc's parts share it
     title: str
     tablet_paths: list[str]
+    layout: dict | None = None  # how the pages came out (PDFs, rendered content): see sources.Part
 
 
 @dataclass
@@ -226,7 +227,7 @@ class InkBridge:
         url: str | None = None,
         rmdoc: bytes | None = None,
         source: Source | None = None,
-        ready_selector: str | None = None,
+        options: Options | None = None,
         default_title: str | None = None,
         source_kind: str | None = None,
         source_ref: str | None = None,
@@ -237,14 +238,15 @@ class InkBridge:
         `default_title`, else "Untitled"), mint a doc ID, let the source prepare its parts, record
         them as "pushing", upload each, and mark it "pushed". If an upload fails, the parts already
         on the tablet are trashed and the records dropped, so a retry starts clean. Refused input
-        raises `PushError` (`WrongKind` for bytes of another kind).
+        raises `PushError` (`WrongKind` for bytes of another kind), as do `options` that do not apply
+        to the source's kind.
         """
         source = source or sources.from_args(html=html, markdown=markdown, pdf=pdf, url=url, rmdoc=rmdoc)
-        if ready_selector and not source.takes_ready_selector:
-            raise PushError(f"ready_selector does not apply to {source.kind}: it waits for a page to render")
+        options = options or Options()
+        options.check(source)
         title = sources.resolve_title(title, source, default_title)
         base_id = self.store.mint_id()
-        parts = await source.prepare(base_id, title, ready_selector=ready_selector, settings=self.settings)
+        parts = await source.prepare(base_id, title, options=options, settings=self.settings)
 
         # Recorded before the upload: a crash part-way leaves a visible record that holds the ID,
         # and a doc that reached the tablet is still found by the ID in its name.
@@ -271,7 +273,8 @@ class InkBridge:
             await self._undo_push(docs, uploaded)
             raise
         log.info("pushed", extra={"doc_id": base_id, "kind": source.kind, "parts": len(parts)})
-        return PushResult(base_id, title, [f"/{self.settings.inbox_folder}/{p.name}" for p in parts])
+        return PushResult(base_id, title, [f"/{self.settings.inbox_folder}/{p.name}" for p in parts],
+                          parts[0].layout if len(parts) == 1 else None)
 
     async def _undo_push(self, docs: list[Doc], uploaded: list[str]) -> None:
         """Take a failed push back: trash what reached the tablet, drop the records and files."""

@@ -3,16 +3,19 @@ turns bytes into one.
 
 A push runs the same steps for every kind (see `InkBridge.push_document`); a Source supplies the
 two that differ: what its content says its title is, and the tablet documents ("parts") it
-becomes. Everything a Source refuses is a `PushError`: `WrongKind` when the bytes are not the kind
+becomes. `Options` say how, beyond what: each applies to some kinds only (`Source.takes`), and
+one given for a kind it does not apply to is refused. Everything a Source refuses is a `PushError`: `WrongKind` when the bytes are not the kind
 they were sent as (HTTP 415), a plain `PushError` when they are but cannot be used (HTTP 400).
 """
 
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 import re
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from html.parser import HTMLParser
 from pathlib import PurePath
 from typing import TYPE_CHECKING, ClassVar
@@ -40,6 +43,48 @@ class WrongKind(PushError):
     """Bytes that are not the kind they were declared (or detected) as: HTTP 415."""
 
 
+LAYOUTS = ("pages", "tall")  # a PDF's: its own pages, or joined into tall pages (see joinpdf)
+
+# What each option does, for refusing one where it does not apply.
+_OPTION_USE = {
+    "ready_selector": "it waits for a page to render",
+    "layout": "it joins a PDF's pages; rendered content is always tall pages",
+}
+
+
+@dataclass(frozen=True)
+class Options:
+    """How to push, beyond what. A default value is no option given."""
+
+    ready_selector: str | None = None  # rendered kinds: wait for this CSS selector before rendering
+    layout: str = "pages"  # pdf: "pages" keeps its pages, "tall" joins them into tall pages
+
+    def __post_init__(self):
+        if self.layout not in LAYOUTS:
+            raise PushError(f"layout must be one of {', '.join(LAYOUTS)}")
+
+    def given(self) -> list[str]:
+        """The options set to something other than their default."""
+        return [f.name for f in fields(self) if getattr(self, f.name) != f.default]
+
+    def check(self, source: Source | type[Source]) -> None:
+        """Refuse options that do not apply to the source's kind."""
+        for name in self.given():
+            if name not in source.takes:
+                raise PushError(f"{name} does not apply to {source.kind}: {_OPTION_USE[name]}")
+
+    def to_json(self) -> str | None:
+        """The given options as JSON, None for none (see from_json)."""
+        given = {k: v for k, v in asdict(self).items() if k in self.given()}
+        return json.dumps(given) if given else None
+
+    @classmethod
+    def from_json(cls, text: str | None) -> Options:
+        """Options kept by to_json; names this version does not know are ignored."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in json.loads(text or "{}").items() if k in known})
+
+
 @dataclass
 class Part:
     """One tablet document a push makes."""
@@ -51,6 +96,7 @@ class Part:
     metadata: dict = field(default_factory=dict)  # carried into the new .metadata (rmdoc)
     ink: dict[str, str] | None = None  # page ID -> .rm hash it arrives with: the new-ink baseline
     keep: dict[str, bytes] = field(default_factory=dict)  # extra files for the doc's directory
+    layout: dict | None = None  # how its pages came out (PDFs and rendered content), for the push result
 
 
 def clean_title(title: str | None) -> str | None:
@@ -68,7 +114,7 @@ def resolve_title(given: str | None, source: Source, default: str | None = None)
 
 class Source:
     kind: ClassVar[str]
-    takes_ready_selector: ClassVar[bool] = False
+    takes: ClassVar[frozenset[str]] = frozenset()  # the Options that apply to this kind
 
     @property
     def ref(self) -> str | None:
@@ -78,24 +124,25 @@ class Source:
     def title_hint(self) -> str | None:
         return None
 
-    async def prepare(self, base_id: str, title: str, *, ready_selector: str | None,
+    async def prepare(self, base_id: str, title: str, *, options: Options,
                       settings: Settings) -> list[Part]:
         raise NotImplementedError
 
 
 class _Rendered(Source):
-    """Content rendered to tall single pages, split at h2 headings when very long."""
+    """Content rendered to one document of tall pages: one page, unless it is very long or has page
+    breaks in it (see render.plan_pages)."""
 
-    takes_ready_selector = True
+    takes = frozenset({"ready_selector"})
 
-    async def _render(self, base_id: str, title: str, ready_selector: str | None, **content) -> list[Part]:
+    async def _render(self, base_id: str, title: str, options: Options, **content) -> list[Part]:
         from .cloud import pdf_files
 
-        rendered = await render.render_tall_pdfs(base_id, title, ready_selector=ready_selector, **content)
-        return [
-            Part(p.doc_id, render.tablet_title(title, p.doc_id, p.part, p.parts), pdf_files(p.pdf), p.pdf)
-            for p in rendered
-        ]
+        pdf, cuts = await render.render_tall_pdf(base_id, title, ready_selector=options.ready_selector, **content)
+        layout = {"layout": "tall", "pages": len(cuts) + 1}
+        if cuts:
+            layout["cuts"] = [{"at_mm": round(c.at / render.PX_PER_MM), "by": c.by} for c in cuts]
+        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
 
 
 @dataclass
@@ -106,8 +153,8 @@ class HtmlSource(_Rendered):
     def title_hint(self) -> str | None:
         return _html_title(self.html)
 
-    async def prepare(self, base_id, title, *, ready_selector, settings):
-        return await self._render(base_id, title, ready_selector, html=self.html)
+    async def prepare(self, base_id, title, *, options, settings):
+        return await self._render(base_id, title, options, html=self.html)
 
 
 @dataclass
@@ -125,8 +172,8 @@ class MarkdownSource(_Rendered):
                 return "".join(c.content for c in inline.children or [] if c.type in ("text", "code_inline"))
         return None
 
-    async def prepare(self, base_id, title, *, ready_selector, settings):
-        return await self._render(base_id, title, ready_selector, html=render.markdown_to_html(self.markdown, title))
+    async def prepare(self, base_id, title, *, options, settings):
+        return await self._render(base_id, title, options, html=render.markdown_to_html(self.markdown, title))
 
 
 @dataclass
@@ -147,16 +194,18 @@ class UrlSource(_Rendered):
         tail = p.path.rstrip("/").rsplit("/", 1)[-1]
         return f"{p.netloc} {tail}".strip() if tail else p.netloc
 
-    async def prepare(self, base_id, title, *, ready_selector, settings):
-        return await self._render(base_id, title, ready_selector, url=self.url)
+    async def prepare(self, base_id, title, *, options, settings):
+        return await self._render(base_id, title, options, url=self.url)
 
 
 @dataclass
 class PdfSource(Source):
-    """A PDF keeps its own pages; it gets a footer line and the ID stamp."""
+    """A PDF keeps its own pages, or with layout="tall" has them joined into tall pages (see
+    joinpdf, which keeps them when it cannot); it gets a footer line and the ID stamp."""
 
     pdf: bytes
     kind: ClassVar[str] = "pdf"
+    takes: ClassVar[frozenset[str]] = frozenset({"layout"})
 
     def __post_init__(self):
         if self.pdf[:5] != b"%PDF-":
@@ -182,11 +231,17 @@ class PdfSource(Source):
         except Exception:
             return None
 
-    async def prepare(self, base_id, title, *, ready_selector, settings):
+    async def prepare(self, base_id, title, *, options, settings):
         from .cloud import pdf_files
 
-        pdf = render.passthrough_pdf(self.pdf, base_id, title)
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf)]
+        pdf, layout = self.pdf, {"layout": "pages"}
+        if options.layout == "tall":
+            from .joinpdf import join_pages
+
+            joined = await asyncio.to_thread(join_pages, self.pdf)
+            pdf, layout = joined.pdf, joined.report()
+        pdf = render.passthrough_pdf(pdf, base_id, title)
+        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
 
 
 @dataclass
@@ -220,7 +275,7 @@ class RmdocSource(Source):
     def title_hint(self) -> str | None:
         return self.rmdoc.metadata.get("visibleName")
 
-    async def prepare(self, base_id, title, *, ready_selector, settings):
+    async def prepare(self, base_id, title, *, options, settings):
         from .overlay import overlay
 
         doc = self.rmdoc

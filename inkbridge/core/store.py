@@ -103,6 +103,11 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE uploads ADD COLUMN result TEXT                             -- push_document's JSON
     """,
+    # 5: an upload's push options (sources.Options, as JSON), e.g. layout. They replace
+    # ready_selector, which is still read for grants made before.
+    """
+    ALTER TABLE uploads ADD COLUMN options TEXT                            -- JSON: the options given
+    """,
 ]
 
 # Rows per IN (...) list; far below SQLite's and Postgres's parameter limits.
@@ -288,12 +293,12 @@ class Store(ABC):
 
     # --- upload grants ----------------------------------------------------------------------
 
-    def upload_create(self, token_hash: str, title: str, kind: str | None, ready_selector: str | None,
+    def upload_create(self, token_hash: str, title: str, kind: str | None, options: str | None,
                       created_at: float, expires_at: float) -> None:
         self._execute(
-            "INSERT INTO uploads (token_hash, title, kind, ready_selector, created_at, expires_at) "
+            "INSERT INTO uploads (token_hash, title, kind, options, created_at, expires_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (token_hash, title, kind, ready_selector, created_at, expires_at),
+            (token_hash, title, kind, options, created_at, expires_at),
         )
 
     def upload_get(self, token_hash: str) -> dict[str, Any] | None:

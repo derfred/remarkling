@@ -98,7 +98,7 @@ async def test_rmdoc_parts_keep_strokes_and_stamp_the_pdf(tmp_path):
 
     source = rmdoc(sample_pdf(), [rm_page([line([(0, 300), (10, 310)])])], name="Old")
     source.files[f"{source.uuid}.local"] = b"{}"
-    [part] = await RmdocSource(source).prepare("rm-new234", "New", ready_selector=None, settings=Settings(data_dir=tmp_path))
+    [part] = await RmdocSource(source).prepare("rm-new234", "New", options=sources.Options(), settings=Settings(data_dir=tmp_path))
     assert part.doc_id == "rm-new234" and part.name == "New · rm-new234"
     assert render.read_id(part.files[".pdf"]) == "rm-new234" and part.original_pdf == part.files[".pdf"]
     assert set(part.files) == {".pdf", ".content", f"/{source.page_ids()[0]}.rm"}  # no .local, no .metadata
@@ -106,5 +106,16 @@ async def test_rmdoc_parts_keep_strokes_and_stamp_the_pdf(tmp_path):
     assert "pushed.rmdoc" in part.keep
 
 
-def test_ready_selector_only_where_a_page_renders():
-    assert {k for k, c in sources.CLASSES.items() if c.takes_ready_selector} == {"markdown", "html", "url"}
+def test_options_apply_to_some_kinds():
+    assert {k for k, c in sources.CLASSES.items() if "ready_selector" in c.takes} == {"markdown", "html", "url"}
+    assert {k for k, c in sources.CLASSES.items() if "layout" in c.takes} == {"pdf"}
+
+
+def test_options_round_trip_as_json():
+    Options = sources.Options
+    assert Options().to_json() is None and Options.from_json(None) == Options()
+    given = Options(ready_selector="#x", layout="tall")
+    assert Options.from_json(given.to_json()) == given
+    assert Options.from_json('{"layout": "tall", "from_a_later_version": 1}') == Options(layout="tall")
+    with pytest.raises(sources.PushError, match="layout must be"):
+        Options(layout="wide")
