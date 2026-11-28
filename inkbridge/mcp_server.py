@@ -45,8 +45,10 @@ mcp = MCPServer(
         "on disk: content already in your context goes to push_document; over ~50 KB, write the text you "
         "would have passed to a file and upload that.\n"
         "- A tablet document (an .rmdoc export, e.g. from the desktop app or the cache explorer): "
-        "create_upload(title, \"rmdoc\"). It goes to /Inbox as it is, notebook pages and ink included, "
-        "as a new copy. Ink already in it is not counted as new, but a pull shows all of the ink.\n\n"
+        "create_upload(kind=\"rmdoc\"), no title needed. It goes to /Inbox as it is, notebook pages and "
+        "ink included, as a new copy. Ink already in it is not counted as new, but a pull shows all of "
+        "the ink.\n"
+        "A title is optional everywhere: without one, the content's own is used.\n\n"
         "Getting annotations back: when the user says they are done, pull_document(doc_id). It fetches "
         "from the tablet, wherever the doc is, and returns only the stretches of page that hold ink, as "
         "image strips. Interpretation into marks starts after the pull, so its result usually says "
@@ -85,21 +87,23 @@ def _since(value: str | None) -> float | None:
 
 @mcp.tool()
 async def push_document(
-    title: str,
+    title: str | None = None,
     html: str | None = None,
     markdown: str | None = None,
     pdf_base64: str | None = None,
     url: str | None = None,
     ready_selector: str | None = None,
 ) -> dict:
-    """Upload content to /Inbox on the tablet. Returns doc_id (keep it), tablet path and parts.
+    """Upload content to /Inbox on the tablet. Returns {doc_id, title, tablet_paths}; keep doc_id.
 
     Pass exactly one of markdown, html, url (a public page) or pdf_base64. Markdown, HTML and URLs
     are rendered to one tall scrolling page, the layout the tablet works best with; very long
-    content is split at h2 headings into several docs ("parts"), all under the one doc_id. A PDF
+    content is split at h2 headings into several tablet docs, all under the one doc_id. A PDF
     keeps its own pages, so pass one only when no source exists, and only a small one: every byte
-    goes through your context. Files and anything over ~50 KB go through create_upload.
-    ready_selector (HTML, url) waits for a CSS selector before rendering: JS-drawn charts, Mermaid.
+    goes through your context. Files, .rmdoc exports and anything over ~50 KB go through
+    create_upload. Without a title, the content's own is used (the first # heading, <title> or
+    <h1>, the PDF's title). ready_selector (markdown, HTML, url) waits for a CSS selector before
+    rendering: JS-drawn charts, Mermaid; it is refused for a PDF.
     """
     result = await get_bridge().push_document(
         title,
@@ -110,7 +114,7 @@ async def push_document(
         ready_selector=ready_selector,
         source_kind="artifact" if html else None,
     )
-    return {"doc_id": result.doc_id, "tablet_path": result.tablet_paths, "parts": result.parts}
+    return asdict(result)
 
 
 def _first(value: str | None) -> str:
@@ -137,20 +141,25 @@ def request_base_url(request) -> str:
 
 
 @mcp.tool()
-async def create_upload(title: str, ctx: Context, kind: str = "pdf", ready_selector: str | None = None) -> dict:
+async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf",
+                        ready_selector: str | None = None) -> dict:
     """A one-time URL to send a file already on disk from a shell, so its bytes never pass through your
     context. For content you already hold (an export, text you wrote), use push_document.
 
     kind is what you will send: "markdown" or "html" (UTF-8; rendered to one tall page, preferred),
     or "pdf" (the default; keeps its pages, for files that only exist as PDF), or "rmdoc" (a
-    tablet document export, pushed as it is with its pages and ink; an empty title keeps its
-    name). ready_selector (HTML) waits for a CSS selector before rendering.
+    tablet document export, pushed as it is with its pages and ink). Without a title, the
+    content's own is used, as push_document does (an .rmdoc's name on the tablet).
+    ready_selector (markdown, HTML) waits for a CSS selector before rendering; it is refused for
+    pdf and rmdoc.
 
-    Run the returned "command" with <file> replaced by the path. curl prints push_document's JSON:
-    keep its doc_id for pull_document. On an error it prints {"detail": ...}: 415 means the file
-    does not match kind (ask again with the right kind), 410 that the URL expired or was used
-    (ask for a new one). Other failures can be retried with the same URL until it expires
-    (expires_in_s). If the shell cannot reach the URL, use push_document instead.
+    Run the returned "command" with <file> replaced by the path. curl prints push_document's JSON
+    ({doc_id, title, tablet_paths}): keep its doc_id for pull_document. On an error it prints
+    {"detail": ...}: 415 means the file does not match kind (ask again with the right kind), 400
+    that it does but cannot be used, 410 that the URL expired (ask for a new one). Other failures
+    (a timeout, 409 still pushing, 502 the reMarkable cloud) can be retried with the same command
+    until the URL expires (expires_in_s): once an upload went through, the URL returns its result
+    again instead of pushing twice. If the shell cannot reach the URL, use push_document instead.
     """
     settings = get_settings()
     try:

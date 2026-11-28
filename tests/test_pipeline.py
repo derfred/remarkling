@@ -2,7 +2,9 @@ import pytest
 
 from inkbridge.config import Settings
 from inkbridge.core import pipeline
+from inkbridge.core import sources
 from inkbridge.core.pipeline import InkBridge
+from inkbridge.core.sources import PushError, WrongKind
 from inkbridge.core.store import SQLiteStore
 from fakes import FakeInterpreter, MemoryTransport
 from rmfixtures import line, rm_page, sample_pdf
@@ -405,8 +407,92 @@ async def test_pushed_rmdoc_is_not_mistaken_for_the_doc_it_was_exported_from(bri
     [pulled] = await bridge.pull_document(copy.doc_id)
     assert pulled.doc_id == copy.doc_id
     assert bridge.store.get(first.doc_id).status == "pushed"
+    # The copy's PDF carries its own ID, so even a lookup by the stamp finds it.
+    from inkbridge.core import render
+
+    on_tablet = t.docs[bridge.store.get(copy.doc_id).rm_uuid][1]
+    assert render.read_id(on_tablet.pdf) == copy.doc_id
+
+
+async def test_rmdoc_without_a_title_keeps_its_name_but_not_its_old_id(bridge):
+    t = bridge.transport
+    first = await bridge.push_document("Spec", pdf=sample_pdf())
+    exported = t.docs[bridge.store.get(first.doc_id).rm_uuid][1]  # named "Spec · <first id>"
+    copy = await bridge.push_document(None, rmdoc=exported.to_zip())
+    assert copy.title == "Spec" and copy.tablet_paths == [f"/Inbox/Spec · {copy.doc_id}"]
+
+
+async def test_ready_selector_is_refused_where_nothing_renders(bridge):
+    with pytest.raises(PushError, match="ready_selector"):
+        await bridge.push_document("x", pdf=sample_pdf(), ready_selector="#done")
+
+
+class TwoParts(sources.Source):
+    kind = "pdf"
+
+    async def prepare(self, base_id, title, *, ready_selector, settings):
+        from inkbridge.core.cloud import pdf_files
+
+        pdf = sample_pdf()
+        return [sources.Part(f"{base_id}.{i}", f"{title} ({i}/2) · {base_id}.{i}", pdf_files(pdf), pdf)
+                for i in (1, 2)]
+
+
+async def test_a_failed_push_is_undone(bridge):
+    t = bridge.transport
+    t.fail_upload_at = 2  # the first part reaches the tablet, the second fails
+    with pytest.raises(Exception, match="503"):
+        await bridge.push_document("Long", source=TwoParts())
+    assert [r.parent for r, _ in t.docs.values()] == ["trash"]
+    assert bridge.store._fetch("SELECT * FROM docs") == []
+    assert not list((bridge.settings.data_dir / "docs").iterdir())
+
+    t.fail_upload_at = None
+    result = await bridge.push_document("Long", source=TwoParts())
+    assert [d.status for d in bridge.store.parts(result.doc_id)] == ["pushed", "pushed"]
+    assert len(result.tablet_paths) == 2
+
+
+async def test_a_push_is_recorded_before_it_uploads(bridge):
+    t = bridge.transport
+    seen = []
+    upload = t.upload_document
+
+    async def watching(*args, **kw):
+        seen.extend((d["doc_id"], d["status"], d["rm_uuid"]) for d in bridge.store._fetch("SELECT * FROM docs"))
+        return await upload(*args, **kw)
+
+    t.upload_document = watching
+    result = await bridge.push_document("Spec", pdf=sample_pdf())
+    assert seen == [(result.doc_id, "pushing", None)]
+    assert bridge.store.get(result.doc_id).status == "pushed"
 
 
 async def test_push_rmdoc_refuses_other_files(bridge):
-    with pytest.raises(ValueError, match="not a zip"):
+    with pytest.raises(WrongKind, match="not a zip"):
         await bridge.push_document("x", rmdoc=b"%PDF-1.7")
+
+
+async def test_rendered_kinds_share_the_pipeline(bridge, monkeypatch):
+    """Markdown, HTML and URLs render through the same steps; the renderer is stubbed (no browser)."""
+    from inkbridge.core import render
+
+    calls = []
+
+    async def fake_render(base_id, title, *, html=None, url=None, ready_selector=None):
+        calls.append((title, html, url, ready_selector))
+        return [render.RenderedPart(f"{base_id}.{i}", render.stamp_id(sample_pdf(), f"{base_id}.{i}"), i, 2)
+                for i in (1, 2)]
+
+    monkeypatch.setattr(render, "render_tall_pdfs", fake_render)
+    md = await bridge.push_document(None, markdown="# The Plan\n\n## One\n\n## Two", ready_selector="#ok")
+    assert md.title == "The Plan"
+    assert md.tablet_paths == [f"/Inbox/The Plan ({i}/2) · {md.doc_id}.{i}" for i in (1, 2)]
+    assert calls[0][0] == "The Plan" and "<h1>The Plan</h1>" in calls[0][1] and calls[0][3] == "#ok"
+    assert [d.source_kind for d in bridge.store.parts(md.doc_id)] == ["markdown", "markdown"]
+
+    html = await bridge.push_document("", html="<title>Page</title><p>x</p>", source_kind="artifact")
+    assert html.title == "Page" and bridge.store.get(f"{html.doc_id}.1").source_kind == "artifact"
+    url = await bridge.push_document(None, url="https://example.com/spec")
+    doc = bridge.store.get(f"{url.doc_id}.2")
+    assert url.title == "example.com spec" and (doc.source_kind, doc.source_ref) == ("url", "https://example.com/spec")

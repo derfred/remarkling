@@ -35,6 +35,7 @@ call). A doc deleted or trashed on the tablet stops being tracked; `remove_docum
 ```
 inkbridge/
   core/
+    sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), type detection
     render.py      # HTML/MD/URL -> tall PDF (Playwright), split at h2 over 5,000 mm, stamp /InkBridgeId
     cloud.py       # reMarkable cloud client (sync15 blob API, notifications websocket)
     rmdoc.py       # a document's files (.rmdoc contents): metadata, content, PDF, page .rm
@@ -241,8 +242,10 @@ Without either, the app is open to the internet or to every pod in the cluster.
 - **Pull reMarkable**: Get Contents of URL, POST `https://<host>/poll`, header
   whatever credentials your proxy asks for on `/poll` → Get Dictionary Value `count`, `titles` → if count > 0, Show
   Notification "Pulled N: titles" (optionally open `trilium_url`), else "Nothing in Outbox".
-- **Send to reMarkable**: Show in Share Sheet for URLs and PDFs; POST `https://<host>/push` as a form
-  with `url` or `file` (and optional `title`), same credentials.
+- **Send to reMarkable**: Show in Share Sheet for URLs and files; POST `https://<host>/push` as a form
+  with `url` or `file` (and optional `title`), same credentials. A file is a PDF, HTML, Markdown or
+  `.rmdoc`, told apart by its bytes, type and name, and at most `UPLOAD_MAX_MB`. The answer is
+  `{doc_id, title, tablet_paths}`.
 
 ## Cache explorer
 
@@ -346,19 +349,44 @@ calls `create_upload(title, kind)` instead and runs the command it returns:
 
 ```sh
 curl -sS --fail-with-body -T spec.md 'https://<host>/upload/<token>'   # create_upload(..., kind="markdown")
-# {"doc_id": "rm-abc123", "title": "Spec", "tablet_path": ["/Inbox/Spec · rm-abc123"], "parts": [...]}
+# {"doc_id": "rm-abc123", "title": "Spec", "tablet_paths": ["/Inbox/Spec · rm-abc123"]}
 ```
 
-`kind` says what is sent: `pdf` (the default), `html`, `markdown` or `rmdoc`; a body that doesn't
-match (no `%PDF-` header, not UTF-8 text, or not a zip) is refused with 415.
+`kind` says what is sent: `pdf` (the default), `html`, `markdown` or `rmdoc`. The URL is good for
+15 minutes and needs no other credential. Once an upload has gone through, sending to the URL again
+returns the same result and pushes nothing, so a client whose connection dropped mid-push just
+retries; a failed upload can be retried with it too.
 
 An `rmdoc` is a tablet document as the desktop app or `/api/docs/{uuid}/rmdoc` exports it. It goes
-to `/Inbox` unchanged, a notebook's pages and any ink included, as a new copy with its own UUID (an
-empty title keeps the document's name). The ink it arrives with is the baseline: `has_new_ink`
-and `changed_pages` count only strokes added afterwards, though a pull renders all of its ink.
-`POST /push` takes an `.rmdoc` file too. The URL is good
-for one upload within 15 minutes, needs no other credential, and a failed upload can be retried
-with it.
+to `/Inbox` unchanged, a notebook's pages and any ink included, as a new copy with its own UUID; its
+PDF, if it has one, is stamped with the new doc ID. The ink it arrives with is the baseline:
+`has_new_ink` and `changed_pages` count only strokes added afterwards, though a pull renders all of
+its ink.
+
+### Pushing
+
+Every way in (`push_document`, `create_upload`, `POST /push`, `inkbridge push`) runs the same steps
+in `InkBridge.push_document`, synchronously, within the request:
+
+1. **Source** (`core/sources.py`): the content as one of `markdown`, `html`, `url`, `pdf` or `rmdoc`,
+   declared or detected from the bytes (`%PDF-`; a zip with `.metadata` and `.content`), then the
+   content type and file name.
+2. **Title**: the one given, else the content's own (the first `#` heading; `<title>`, then
+   `<h1>`; the PDF's title; the URL's host and last path segment; the `.rmdoc`'s name), else the
+   file name, else "Untitled". An old ` · rm-…` suffix is dropped, so a re-pushed export is not named
+   after its old ID.
+3. **Prepare**, the one step per kind: render markdown, HTML and URLs to tall pages (split at h2 when
+   very long; `ready_selector` applies only here); add a footer to a PDF; carry over an `.rmdoc`'s
+   files. Every part's PDF is stamped with its doc ID.
+4. **Record** each part as `pushing`, **upload** it to `/Inbox`, mark it `pushed`. Cloud requests are
+   retried on network errors and 5xx. If an upload still fails, the parts already on the tablet are
+   trashed and the records dropped, so a retry starts clean.
+
+The answer is always `{doc_id, title, tablet_paths}`; a split doc's parts share the `doc_id`. Errors
+are the same for every route and kind: 415 for a file that is not the kind it was sent as, 400 for
+one that is but cannot be used (or a `ready_selector` for a PDF), 413 for one over `UPLOAD_MAX_MB`,
+502 when the reMarkable cloud failed (worth a retry). An upload URL also answers 410 once expired
+and 409 while its push is running.
 
 The round trip needs no folder moves: Claude keeps the doc ID from `push_document`, the user
 annotates the doc wherever it is, and when they say so Claude calls `pull_document(doc_id)`, which

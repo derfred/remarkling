@@ -5,7 +5,7 @@ import pytest
 
 from inkbridge import uploads
 from inkbridge.core.store import SQLiteStore
-from inkbridge.uploads import UploadError, Uploads, token_hash, upload_content
+from inkbridge.uploads import UploadError, Uploads, token_hash
 
 
 @pytest.fixture
@@ -20,13 +20,40 @@ def test_grant_round_trip_single_use_and_release(grants):
     assert (claimed.title, claimed.kind, claimed.ready_selector) == ("Spec", "markdown", "#ready")
     with pytest.raises(UploadError) as e:
         grants.claim(token)
-    assert e.value.status == 410 and "already used" in str(e.value)
+    assert e.value.status == 409 and "still being pushed" in str(e.value)
     grants.release(claimed)  # a failed upload frees it again
     assert grants.claim(token) == grant
-    grants.complete(grant, "rm-aaaaaa")
+    grants.complete(grant, "rm-aaaaaa", {"doc_id": "rm-aaaaaa", "title": "Spec", "tablet_paths": []})
     grants.release(grant)  # no effect once it pushed something
-    with pytest.raises(UploadError):
-        grants.claim(token)
+    again = grants.claim(token)  # done: the result comes back instead of a new claim
+    assert again.result == {"doc_id": "rm-aaaaaa", "title": "Spec", "tablet_paths": []}
+
+
+def test_a_claim_that_never_finished_goes_stale(grants, monkeypatch):
+    token, _ = grants.create("Spec")
+    grants.claim(token)
+    later = time.time() + uploads.CLAIM_STALE_S + 1
+    monkeypatch.setattr(uploads.time, "time", lambda: later)
+    assert grants.claim(token).result is None  # claimed afresh
+
+
+def test_the_result_outlives_the_expiry(grants, monkeypatch):
+    grants.ttl_s = 60
+    token, grant = grants.create("Spec")
+    grants.claim(token)
+    grants.complete(grant, "rm-aaaaaa", {"doc_id": "rm-aaaaaa"})
+    later = time.time() + 61
+    monkeypatch.setattr(uploads.time, "time", lambda: later)
+    assert grants.claim(token).result == {"doc_id": "rm-aaaaaa"}
+
+
+def test_title_is_optional_and_ready_selector_needs_a_rendered_kind(grants):
+    token, _ = grants.create(None, "rmdoc")
+    assert grants.claim(token).title == ""
+    for kind in ("pdf", "rmdoc"):
+        with pytest.raises(ValueError, match="does not apply"):
+            grants.create("x", kind, "#ready")
+    grants.create("x", "html", "#ready")
 
 
 def test_only_the_token_hash_is_stored(grants):
@@ -91,15 +118,3 @@ def test_unknown_kind_is_refused(grants):
 def test_default_kind_is_pdf(grants):
     token, _ = grants.create("Spec")
     assert grants.claim(token).kind == "pdf"
-
-
-def test_upload_content():
-    assert upload_content(b"%PDF-1.7 ...", "pdf") == {"pdf": b"%PDF-1.7 ..."}
-    assert upload_content("# Tïtle".encode(), "markdown") == {"markdown": "# Tïtle"}
-    assert upload_content(b"\xef\xbb\xbf<p>x</p>", "html") == {"html": "<p>x</p>"}  # BOM dropped
-    assert upload_content(b"PK\x03\x04...", "rmdoc") == {"rmdoc": b"PK\x03\x04..."}
-    for data, kind in ((b"# not a pdf", "pdf"), (b"\xff\xfe\x00", "markdown"), (b"%PDF-\xff", "html"),
-                       (b"%PDF-1.7", "rmdoc")):
-        with pytest.raises(UploadError) as e:
-            upload_content(data, kind)
-        assert e.value.status == 415

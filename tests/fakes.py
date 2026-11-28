@@ -7,7 +7,7 @@ import json
 from dataclasses import replace
 from uuid import uuid4
 
-from inkbridge.core.cloud import RemoteDoc, pdf_content
+from inkbridge.core.cloud import CloudError, RemoteDoc, pdf_content
 from inkbridge.core.rmdoc import RmDoc
 
 
@@ -15,6 +15,8 @@ class MemoryTransport:
     def __init__(self):
         self.docs: dict[str, tuple[RemoteDoc, RmDoc]] = {}
         self.moves = 0
+        self.uploads = 0
+        self.fail_upload_at: int | None = None  # the nth upload_document raises, as a cloud error would
 
     async def aclose(self):
         pass
@@ -41,22 +43,24 @@ class MemoryTransport:
         r, doc = self.docs[uuid]
         self.docs[uuid] = (replace(r, parent="trash", version=r.version + "t"), doc)
 
-    async def upload_pdf(self, pdf, visible_name, folder):
+    async def upload_document(self, files, visible_name, folder, metadata=None):
         u = str(uuid4())
-        page = str(uuid4())
-        content = pdf_content(1)
-        content["cPages"] = {"pages": [{"id": page, "redir": {"value": 0}}]}
-        doc = RmDoc(u, {f"{u}.pdf": pdf, f"{u}.content": json.dumps(content).encode(),
-                        f"{u}.metadata": json.dumps({"visibleName": visible_name}).encode()})
-        self.docs[u] = (RemoteDoc(u, visible_name, folder, version="v1"), doc)
+        self.uploads += 1
+        if self.fail_upload_at == self.uploads:
+            raise CloudError("PUT root: 503")
+        named = {u + n: b for n, b in files.items() if not n.endswith((".local", ".metadata"))}
+        content = json.loads(named.get(f"{u}.content", b"{}"))
+        if f"{u}.pdf" in named and not content.get("cPages"):
+            # What the tablet adds once it has the document: a page ID for the PDF's page.
+            content["cPages"] = {"pages": [{"id": str(uuid4()), "redir": {"value": 0}}]}
+            named[f"{u}.content"] = json.dumps(content).encode()
+        named[f"{u}.metadata"] = json.dumps({**(metadata or {}), "visibleName": visible_name}).encode()
+        self.docs[u] = (RemoteDoc(u, visible_name, folder, version="v1"), RmDoc(u, named))
         return u
 
-    async def upload_rmdoc(self, rmdoc, visible_name, folder):
-        u = str(uuid4())
-        doc = rmdoc.renamed(u)
-        doc.files[f"{u}.metadata"] = json.dumps({**rmdoc.metadata, "visibleName": visible_name}).encode()
-        self.docs[u] = (RemoteDoc(u, visible_name, folder, version="v1"), doc)
-        return u
+    async def upload_pdf(self, pdf, visible_name, folder):
+        return await self.upload_document({".pdf": pdf, ".content": json.dumps(pdf_content(1)).encode()},
+                                          visible_name, folder)
 
     async def download(self, remote):
         if remote.uuid not in self.docs:

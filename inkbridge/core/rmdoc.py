@@ -51,16 +51,6 @@ class RmDoc:
     def rm_file(self, page_id: str) -> bytes | None:
         return self.files.get(f"{self.uuid}/{page_id}.rm")
 
-    def renamed(self, uuid: str) -> "RmDoc":
-        """The same document under another UUID: every file moved to the new name."""
-        def rename(name: str) -> str:
-            for old, new in ((self.uuid + "/", uuid + "/"), (self.uuid + ".", uuid + ".")):
-                if name.startswith(old):
-                    return new + name[len(old):]
-            return name
-
-        return RmDoc(uuid=uuid, files={rename(n): b for n, b in self.files.items()})
-
     def ink_pages(self) -> dict[str, str]:
         """Page ID -> SHA-256 of the page's strokes file, as the cloud index reports it."""
         prefix = self.uuid + "/"

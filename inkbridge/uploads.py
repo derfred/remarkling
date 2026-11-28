@@ -1,26 +1,35 @@
-"""Upload grants: short-lived, single-use URLs that take a file's bytes straight to push_document.
+"""Upload grants: short-lived URLs that take a file's bytes straight to push_document.
 
 An agent with a shell asks for one over MCP (`create_upload`) and sends the file with
 `curl -T file.pdf <url>`, so large files never pass through the model's context. The URL is the
 credential: its token is a random secret, and the store keeps only the token's SHA-256 with the
-grant (title, kind, expiry). Claiming a grant is one conditional UPDATE, so a URL works once,
+grant (title, kind, expiry). Claiming a grant is one conditional UPDATE, so a URL pushes once,
 across the server and poller containers and across restarts, and expires after UPLOAD_TTL_S.
+
+A grant is created, then claimed by an upload, then done (it holds the push's result) or, if the
+push failed, released to be claimed again. Sending to a done URL again returns the same result
+without pushing again: a client whose connection timed out while the push went through just
+retries. A claim that never finished (a restart mid-push) goes stale after CLAIM_STALE_S.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from .core.sources import CLASSES, KINDS
 
 if TYPE_CHECKING:
     from .core.store import Store
 
-KINDS = ("pdf", "html", "markdown", "rmdoc")
 # Expired grants stay this long, as a record of what was uploaded, then are deleted.
 KEEP_S = 7 * 86400
+# A claim older than this with no result is taken to have died with its process.
+CLAIM_STALE_S = 600
 
 
 class UploadError(Exception):
@@ -31,11 +40,12 @@ class UploadError(Exception):
 
 @dataclass
 class Grant:
-    title: str
+    title: str  # "" for none: the title then comes from the content
     kind: str  # pdf | html | markdown | rmdoc, declared by create_upload
     ready_selector: str | None
     expires: float
     token_hash: str
+    result: dict[str, Any] | None = None  # set once done: what the upload returned
 
 
 def token_hash(token: str) -> str:
@@ -47,51 +57,45 @@ class Uploads:
         self.store = store
         self.ttl_s = ttl_s
 
-    def create(self, title: str, kind: str = "pdf", ready_selector: str | None = None) -> tuple[str, Grant]:
+    def create(self, title: str | None, kind: str = "pdf", ready_selector: str | None = None) -> tuple[str, Grant]:
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+        if ready_selector and not CLASSES[kind].takes_ready_selector:
+            raise ValueError(f"ready_selector does not apply to kind {kind!r}: it waits for a page to render")
+        title = (title or "").strip()
         token = secrets.token_urlsafe(24)
         t = time.time()
-        grant = Grant(title, kind, ready_selector, t + self.ttl_s, token_hash(token))
+        grant = Grant(title, kind, ready_selector or None, t + self.ttl_s, token_hash(token))
         self.store.upload_prune(t - KEEP_S)
-        self.store.upload_create(grant.token_hash, title, kind, ready_selector, t, grant.expires)
+        self.store.upload_create(grant.token_hash, title, kind, grant.ready_selector, t, grant.expires)
         return token, grant
 
     def claim(self, token: str) -> Grant:
-        """The grant behind a token, claimed for one upload; an UploadError if there is none to claim."""
+        """The grant behind a token, claimed for one upload. A done grant comes back with its
+        `result` set and is not claimed. An UploadError if there is nothing to claim."""
         h = token_hash(token)
-        claimed = self.store.upload_claim(h, time.time())
+        t = time.time()
+        claimed = self.store.upload_claim(h, t, t - CLAIM_STALE_S)
         row = self.store.upload_get(h)
         if row is None:
             raise UploadError(403, "invalid upload URL")
-        if not claimed:
-            if row["claimed_at"] is not None:
-                raise UploadError(410, "upload URL already used; ask for a new one with create_upload")
+        grant = Grant(row["title"], row["kind"], row["ready_selector"], row["expires_at"], h,
+                      json.loads(row["result"]) if row.get("result") else None)
+        if claimed or grant.result is not None:
+            return grant
+        if row["doc_id"] is not None:  # done before results were kept
+            raise UploadError(410, f"upload URL already used, for {row['doc_id']}")
+        if row["expires_at"] <= t:
             raise UploadError(410, "upload URL expired; ask for a new one with create_upload")
-        return Grant(row["title"], row["kind"], row["ready_selector"], row["expires_at"], h)
+        raise UploadError(409, "an upload to this URL is still being pushed; retry in a minute")
 
     def release(self, grant: Grant) -> None:
-        """Make a claimed grant usable again: the upload failed before anything reached the tablet."""
+        """Make a claimed grant usable again: the upload failed and pushed nothing."""
         self.store.upload_release(grant.token_hash)
 
-    def complete(self, grant: Grant, doc_id: str) -> None:
-        self.store.upload_done(grant.token_hash, doc_id)
-
-
-def upload_content(data: bytes, kind: str) -> dict[str, str | bytes]:
-    """push_document's content argument for an upload of the grant's kind; checks the body fits it."""
-    if kind == "pdf":
-        if data[:5] != b"%PDF-":
-            raise UploadError(415, 'not a PDF; for HTML or Markdown ask create_upload with kind="html" or "markdown"')
-        return {"pdf": data}
-    if kind == "rmdoc":
-        if data[:4] != b"PK\x03\x04":
-            raise UploadError(415, "not an .rmdoc (a zip archive); for a PDF ask create_upload with kind=\"pdf\"")
-        return {"rmdoc": data}
-    try:
-        return {kind: data.decode("utf-8-sig")}
-    except UnicodeDecodeError as e:
-        raise UploadError(415, f"not UTF-8 text, which kind {kind!r} needs") from e
+    def complete(self, grant: Grant, doc_id: str, result: dict[str, Any]) -> None:
+        self.store.upload_done(grant.token_hash, doc_id, result)
+        grant.result = result
 
 
 def get_uploads() -> Uploads:

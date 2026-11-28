@@ -97,6 +97,12 @@ MIGRATIONS: list[str] = [
       doc_id         TEXT                                                  -- the doc it pushed
     )
     """,
+    # 4: an upload's result, returned again when its URL is used again (a retry after a timeout).
+    # uploads.kind gains "rmdoc"; docs.status gains "pushing" (recorded, not yet on the tablet) and
+    # docs.source_kind "rmdoc".
+    """
+    ALTER TABLE uploads ADD COLUMN result TEXT                             -- push_document's JSON
+    """,
 ]
 
 # Rows per IN (...) list; far below SQLite's and Postgres's parameter limits.
@@ -294,19 +300,22 @@ class Store(ABC):
         rows = self._fetch("SELECT * FROM uploads WHERE token_hash = ?", (token_hash,))
         return rows[0] if rows else None
 
-    def upload_claim(self, token_hash: str, at: float) -> bool:
-        """Mark an unexpired, unclaimed grant claimed; False if it is missing, expired or claimed."""
+    def upload_claim(self, token_hash: str, at: float, stale_before: float) -> bool:
+        """Mark an unexpired grant claimed; False if it is missing, expired, done, or claimed since
+        `stale_before` (an older claim that never finished was cut short, e.g. by a restart)."""
         return self._execute(
-            "UPDATE uploads SET claimed_at = ? WHERE token_hash = ? AND claimed_at IS NULL AND expires_at > ?",
-            (at, token_hash, at),
+            "UPDATE uploads SET claimed_at = ? WHERE token_hash = ? AND expires_at > ? AND doc_id IS NULL "
+            "AND (claimed_at IS NULL OR claimed_at < ?)",
+            (at, token_hash, at, stale_before),
         ) == 1
 
     def upload_release(self, token_hash: str) -> None:
         """Unclaim a grant whose upload failed before it pushed anything."""
         self._execute("UPDATE uploads SET claimed_at = NULL WHERE token_hash = ? AND doc_id IS NULL", (token_hash,))
 
-    def upload_done(self, token_hash: str, doc_id: str) -> None:
-        self._execute("UPDATE uploads SET doc_id = ? WHERE token_hash = ?", (doc_id, token_hash))
+    def upload_done(self, token_hash: str, doc_id: str, result: dict[str, Any] | None = None) -> None:
+        self._execute("UPDATE uploads SET doc_id = ?, result = ? WHERE token_hash = ?",
+                      (doc_id, json.dumps(result) if result is not None else None, token_hash))
 
     def upload_prune(self, before: float) -> int:
         """Delete grants that expired before `before`."""

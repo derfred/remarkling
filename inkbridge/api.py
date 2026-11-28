@@ -17,9 +17,11 @@ import json
 import mimetypes
 import time
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path, PurePath
 from urllib.parse import quote
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import HTMLResponse, RedirectResponse, Response
@@ -29,12 +31,11 @@ from .config import get_settings
 from .core.explorer import KINDS, CacheSnapshot
 from .core.pipeline import get_bridge
 from .core.renderer import PageNotFound, Renderer
-from .core.cloud import RemoteDoc
+from .core import sources
+from .core.cloud import CloudError, RemoteDoc
 from .mcp_server import mcp
-from .uploads import UploadError, get_uploads, upload_content
+from .uploads import UploadError, get_uploads
 
-MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt"}
-HTML_SUFFIXES = {".html", ".htm"}
 UI_DIR = Path(__file__).parent / "web"
 
 
@@ -118,6 +119,31 @@ def _mcp_app():
                                    stateless_http=True, host="0.0.0.0")
 
 
+def _raise_http(e: BaseException):
+    """Raise the HTTP error for a failed push (see `_http_error`), or `e` itself if it has none."""
+    err = _http_error(e) if isinstance(e, Exception) else e
+    if err is e:
+        raise e
+    raise err from e
+
+
+def _http_error(e: Exception) -> Exception:
+    """The HTTP error for a failed push, the same for every route and kind: 415 for a file that is
+    not the kind it was sent as, 400 for one that is but cannot be used, 413 for one too large,
+    502 when the reMarkable cloud failed (worth a retry). Anything else stays a 500."""
+    if isinstance(e, HTTPException):
+        return e
+    if isinstance(e, UploadError):
+        return HTTPException(e.status, str(e))
+    if isinstance(e, sources.WrongKind):
+        return HTTPException(415, str(e))
+    if isinstance(e, ValueError):  # a PushError, or content a renderer could not use
+        return HTTPException(400, f"unusable file: {e}" if not isinstance(e, sources.PushError) else str(e))
+    if isinstance(e, (CloudError, httpx.TransportError)):
+        return HTTPException(502, f"reMarkable cloud: {e}")
+    return e
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with mcp.session_manager.run():
@@ -149,36 +175,40 @@ def create_app() -> FastAPI:
         url: str | None = Form(None),
         title: str | None = Form(None),
     ):
-        bridge = get_bridge()
+        """A file (PDF, HTML, Markdown or .rmdoc, told apart by its bytes, type and name) or a url.
+        Returns {doc_id, title, tablet_paths}, as every push does."""
         if file is None and not url:
             raise HTTPException(400, "send a file or a url")
-        if file is None:
-            result = await bridge.push_document(title, url=url, source_kind="url", source_ref=url)
-        else:
-            data = await file.read()
-            suffix = PurePath(file.filename or "").suffix.lower()
-            ctype = (file.content_type or "").split(";")[0]
-            name = title or PurePath(file.filename or "").stem or None
-            if suffix == ".rmdoc":
-                result = await bridge.push_document(title, rmdoc=data, source_ref=file.filename)
-            elif ctype == "application/pdf" or suffix == ".pdf" or data[:5] == b"%PDF-":
-                result = await bridge.push_document(name, pdf=data, source_ref=file.filename)
-            elif ctype == "text/html" or suffix in HTML_SUFFIXES:
-                result = await bridge.push_document(name, html=data.decode(), source_ref=file.filename)
-            elif ctype in ("text/markdown", "text/plain") or suffix in MARKDOWN_SUFFIXES:
-                result = await bridge.push_document(name, markdown=data.decode(), source_ref=file.filename)
+        try:
+            if file is None:
+                kw = {"source": sources.UrlSource(url), "source_kind": "url"}
             else:
-                raise HTTPException(415, f"unsupported file type {ctype or suffix}")
-        return {"doc_id": result.doc_id, "title": result.title}
+                limit = get_settings().upload_max_mb * 2**20
+                data = await file.read(limit + 1)
+                if len(data) > limit:
+                    raise UploadError(413, f"file larger than {get_settings().upload_max_mb} MB")
+                kw = {
+                    "source": sources.from_bytes(data, filename=file.filename, content_type=file.content_type),
+                    "default_title": PurePath(file.filename or "").stem,
+                    "source_ref": file.filename,
+                }
+            result = await get_bridge().push_document(title, **kw)
+        except Exception as e:
+            _raise_http(e)
+        return asdict(result)
 
     @app.api_route("/upload/{token}", methods=["PUT", "POST"])
     async def upload(token: str, request: Request):
-        """The body of a create_upload URL: a PDF, HTML, Markdown or .rmdoc file, e.g. `curl -T spec.pdf <url>`."""
+        """The body of a create_upload URL: a PDF, HTML, Markdown or .rmdoc file, e.g. `curl -T spec.pdf <url>`.
+
+        Sent again after it went through, it returns the same result and pushes nothing."""
         uploads = get_uploads()
         try:
             grant = uploads.claim(token)
         except UploadError as e:
             raise HTTPException(e.status, str(e)) from e
+        if grant.result is not None:
+            return grant.result
         try:
             limit = get_settings().upload_max_mb * 2**20
             body = bytearray()
@@ -186,25 +216,16 @@ def create_app() -> FastAPI:
                 body += chunk
                 if len(body) > limit:
                     raise UploadError(413, f"upload larger than {get_settings().upload_max_mb} MB")
-            if not body:
-                raise UploadError(400, "empty upload")
-            content = upload_content(bytes(body), grant.kind)
+            source = sources.from_bytes(bytes(body), grant.kind)
             result = await get_bridge().push_document(
-                grant.title, **content, ready_selector=grant.ready_selector if grant.kind in ("html", "markdown") else None,
-                source_ref="upload",
+                grant.title, source=source, ready_selector=grant.ready_selector, source_ref="upload",
             )
-        except UploadError as e:
-            uploads.release(grant)
-            raise HTTPException(e.status, str(e)) from e
-        except ValueError as e:
-            uploads.release(grant)
-            raise HTTPException(400, f"unusable upload: {e}") from e
-        except BaseException:
-            uploads.release(grant)
-            raise
-        uploads.complete(grant, result.doc_id)
-        return {"doc_id": result.doc_id, "title": result.title, "tablet_path": result.tablet_paths,
-                "parts": result.parts}
+        except BaseException as e:
+            uploads.release(grant)  # nothing is left on the tablet: a failed push undoes itself
+            _raise_http(e)
+        out = asdict(result)
+        uploads.complete(grant, result.doc_id, out)
+        return out
 
     # --- cache explorer: read-only REST API under /api/cache, web UI at /ui ---------------------
 
