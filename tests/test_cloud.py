@@ -6,6 +6,7 @@ import pytest
 from websockets.asyncio.server import serve
 
 from inkbridge.core.cloud import (
+    CloudError,
     CloudTransport,
     Entry,
     Index,
@@ -105,6 +106,49 @@ async def test_upload_list_download_move(cloud):
     # Folders are created once and reused.
     folders = [e for e in Index.parse(fake.blobs[fake.root]).entries]
     assert len(folders) == 3  # Inbox, Outbox, the document
+
+
+async def test_upload_a_document_s_files_as_a_new_document(cloud):
+    from rmfixtures import line, rm_page, rmdoc
+
+    fake, t = cloud
+    source = rmdoc(sample_pdf(), [rm_page([line([(0, 300), (10, 310)])])], name="Old name", parent="elsewhere")
+    source.files[f"{source.uuid}.local"] = b"{}"
+    files = {n[len(source.uuid):]: b for n, b in source.files.items()}
+    u = await t.upload_document(files, "Spec · rm-abcdef", "Inbox", metadata=source.metadata)
+    assert u != source.uuid
+    [remote] = await t.list_folder("Inbox")
+    assert (remote.uuid, remote.name) == (u, "Spec · rm-abcdef")
+    assert remote.pages == source.ink_pages()  # the cloud reports the same strokes hashes
+    doc = await t.download(remote)
+    assert doc.pdf == source.pdf and doc.content == source.content
+    assert doc.rm_file(source.page_ids()[0]) == source.rm_file(source.page_ids()[0])
+    assert doc.metadata["type"] == "DocumentType" and doc.metadata["parent"] != "elsewhere"
+    assert f"{u}.local" not in doc.files
+
+
+async def test_server_and_network_errors_are_retried(cloud):
+    fake, t = cloud
+    t.retry_delays = (0, 0)
+    inner = fake.handler
+    failures = {"left": 2}
+
+    def flaky(request):
+        if request.url.path.startswith("/sync/v3/files/") and request.method == "PUT" and failures["left"]:
+            failures["left"] -= 1
+            if failures["left"]:
+                return httpx.Response(503)
+            raise httpx.ConnectError("reset")
+        return inner(request)
+
+    t.client = httpx.AsyncClient(transport=httpx.MockTransport(flaky))
+    u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
+    assert failures["left"] == 0 and [d.uuid for d in await t.list_folder("Inbox")] == [u]
+
+    t.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503)
+                                                               if not r.url.path.endswith("/user/new") else inner(r)))
+    with pytest.raises(CloudError, match="503"):
+        await t.list_folder("Inbox")  # gives up after the retries
 
 
 async def test_user_token_refreshes_on_401(cloud):

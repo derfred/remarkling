@@ -146,8 +146,11 @@ def test_page_previews_share_one_download(client):
     assert len(calls) == 2
 
 
-def _upload_url(**kw):
-    token, _ = uploads.get_uploads().create(**{"title": "Spec", **kw})
+def _upload_url(ready_selector=None, layout="pages", **kw):
+    from inkbridge.core.sources import Options
+
+    options = Options(ready_selector=ready_selector, layout=layout)
+    token, _ = uploads.get_uploads().create(**{"title": "Spec", **kw}, options=options)
     return f"/upload/{token}"
 
 
@@ -159,8 +162,12 @@ def test_upload_pdf_once(client):
     [row] = client.bridge.store._fetch("SELECT * FROM uploads")
     assert row["doc_id"] == doc.doc_id and row["claimed_at"] and url.rsplit("/", 1)[1] not in str(row)
     assert doc.title == "Spec" and doc.source_kind == "pdf" and doc.source_ref == "upload"
-    assert r.json()["tablet_path"] == [f"/Inbox/Spec · {doc.doc_id}"]
-    assert client.put(url, content=sample_pdf()).status_code == 410
+    assert r.json() == {"doc_id": doc.doc_id, "title": "Spec", "tablet_paths": [f"/Inbox/Spec · {doc.doc_id}"],
+                        "layout": {"layout": "pages"}}
+    # Sent again (say curl timed out while the push went through): the same result, no second push.
+    again = client.put(url, content=sample_pdf())
+    assert again.status_code == 200 and again.json() == r.json()
+    assert len(client.bridge.transport.docs) == 1
 
 
 def test_upload_markdown_and_html(client, monkeypatch):
@@ -168,18 +175,82 @@ def test_upload_markdown_and_html(client, monkeypatch):
 
     async def fake_push(title, **kw):
         calls.append((title, kw))
-        return pipeline.PushResult("rm-aaaaaa", title, ["/Inbox/x"], ["rm-aaaaaa"])
+        return pipeline.PushResult("rm-aaaaaa", title, ["/Inbox/x"])
 
     monkeypatch.setattr(client.bridge, "push_document", fake_push)
     assert client.put(_upload_url(kind="markdown"), content="# Hi".encode()).status_code == 200
-    r = client.post(_upload_url(kind="html", ready_selector="#done"), content=b"<p>x</p>")
+    r = client.post(_upload_url(kind="html", ready_selector="#done"), content=b"\xef\xbb\xbf<p>x</p>")
     assert r.status_code == 200
     # The declared kind decides, not the Content-Type: a PDF grant refuses HTML.
     r = client.put(_upload_url(), content=b"<p>x</p>", headers={"Content-Type": "text/html"})
     assert r.status_code == 415 and "not a PDF" in r.json()["detail"]
-    assert len(calls) == 2
-    assert calls[0] == ("Spec", {"markdown": "# Hi", "ready_selector": None, "source_ref": "upload", "layout": "pages"})
-    assert calls[1] == ("Spec", {"html": "<p>x</p>", "ready_selector": "#done", "source_ref": "upload", "layout": "pages"})
+    assert client.put(_upload_url(kind="markdown"), content=b"\xff\xfe\x00").status_code == 415
+    assert [(t, type(kw["source"]).__name__, kw["options"].ready_selector) for t, kw in calls] == [
+        ("Spec", "MarkdownSource", None), ("Spec", "HtmlSource", "#done")]
+    assert calls[1][1]["source"].html == "<p>x</p>"  # BOM dropped
+
+
+def test_upload_and_push_rmdoc(client):
+    from rmfixtures import notebook
+
+    source = notebook([rm_page([line([(0, 300), (10, 310)])])])
+    r = client.put(_upload_url(kind="rmdoc"), content=source.to_zip())
+    assert r.status_code == 200, r.text
+    doc = client.bridge.store.get(r.json()["doc_id"])
+    assert doc.title == "Spec" and doc.source_kind == "rmdoc"
+    assert client.put(_upload_url(kind="rmdoc", title=""), content=source.to_zip()).json()["title"] == "Notes"
+    assert client.put(_upload_url(kind="rmdoc"), content=sample_pdf()).status_code == 415
+
+    r = client.post("/push", files={"file": ("notes.rmdoc", source.to_zip(), "application/octet-stream")})
+    assert r.status_code == 200, r.text
+    assert r.json()["title"] == "Notes"  # the document's own name, not the file's
+    # Told apart by its bytes: no file name or type needed.
+    r = client.post("/push", files={"file": ("shared-file", source.to_zip(), "application/zip")})
+    assert r.status_code == 200, r.text
+    assert r.json()["layout"] is None and set(r.json()) == {"doc_id", "title", "tablet_paths", "layout"}
+
+
+def test_push_and_upload_refuse_the_same_way(client):
+    """415 for bytes that are not the kind they were sent as, 400 for bytes that are but are
+    broken, whichever route and kind."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.metadata", "{}")  # a zip with a .metadata but no .content
+    broken_rmdoc = buf.getvalue()
+    cases = [
+        ("pdf", "x.pdf", b"%PDF-1.7 not really", 400),
+        ("rmdoc", "x.rmdoc", broken_rmdoc, 400),
+        ("markdown", "x.md", b"\xff\xfe\x00", 415),
+        ("rmdoc", "x.rmdoc", b"plain text", 415),
+        ("pdf", "x.pdf", b"plain text", 415),
+    ]
+    for kind, name, data, status in cases:
+        r = client.post("/push", files={"file": (name, data, "application/octet-stream")})
+        assert r.status_code == status, (name, data, r.text)
+        u = client.put(_upload_url(kind=kind), content=data)
+        assert u.status_code == status, (kind, data, u.text)
+    assert client.put(_upload_url(), content=b"").status_code == 400
+
+
+def test_push_size_limit(client, monkeypatch):
+    monkeypatch.setenv("UPLOAD_MAX_MB", "0")
+    config.get_settings.cache_clear()
+    r = client.post("/push", files={"file": ("spec.pdf", sample_pdf(), "application/pdf")})
+    assert r.status_code == 413
+
+
+def test_cloud_failure_is_a_502_and_the_url_can_be_retried(client):
+    t = client.bridge.transport
+    t.fail_upload_at = 1
+    url = _upload_url()
+    r = client.put(url, content=sample_pdf())
+    assert r.status_code == 502 and "reMarkable cloud" in r.json()["detail"]
+    assert client.bridge.store._fetch("SELECT * FROM docs") == []  # the failed push left nothing
+    r = client.put(url, content=sample_pdf())
+    assert r.status_code == 200, r.text
 
 
 def test_failed_upload_can_be_retried(client, monkeypatch):
@@ -202,9 +273,19 @@ def test_bad_upload_tokens(client):
 def test_upload_with_layout_tall(client):
     from test_joinpdf import paged_pdf
 
-    r = client.put(_upload_url() + "?layout=tall", content=paged_pdf(4))
+    r = client.put(_upload_url(layout="tall"), content=paged_pdf(4))  # the grant holds the layout
     assert r.status_code == 200, r.text
     assert r.json()["layout"]["layout"] == "tall" and r.json()["layout"]["joined"] == 4
-    url = _upload_url()
-    assert client.put(url + "?layout=wide", content=paged_pdf(2)).status_code == 422
-    assert client.put(url, content=paged_pdf(2)).json()["layout"] == {"layout": "pages"}  # not claimed by the 422
+    assert client.put(_upload_url(), content=paged_pdf(2)).json()["layout"] == {"layout": "pages"}
+
+
+def test_push_with_layout(client):
+    from test_joinpdf import paged_pdf
+
+    r = client.post("/push", files={"file": ("x.pdf", paged_pdf(4), "application/pdf")}, data={"layout": "tall"})
+    assert r.status_code == 200, r.text
+    assert r.json()["layout"]["joined"] == 4
+    r = client.post("/push", files={"file": ("x.pdf", paged_pdf(2), "application/pdf")}, data={"layout": "wide"})
+    assert r.status_code == 400 and "layout must be" in r.json()["detail"]
+    r = client.post("/push", files={"file": ("x.md", b"# Hi", "text/markdown")}, data={"layout": "tall"})
+    assert r.status_code == 400 and "layout does not apply to markdown" in r.json()["detail"]

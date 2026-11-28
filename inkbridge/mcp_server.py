@@ -11,6 +11,7 @@ from mcp.server.mcpserver import Context, Image, MCPServer
 
 from .config import get_settings
 from .core.pipeline import NotOnTablet, get_bridge
+from .core.sources import Options
 from .uploads import get_uploads
 
 MAX_IMAGES = 10
@@ -48,7 +49,12 @@ mcp = MCPServer(
         "the doc_id is in curl's output. Without a shell, or if the URL is unreachable from it, pass "
         "markdown or HTML to push_document. create_upload saves context only when the bytes are already "
         "on disk: content already in your context goes to push_document; over ~50 KB, write the text you "
-        "would have passed to a file and upload that.\n\n"
+        "would have passed to a file and upload that.\n"
+        "- A tablet document (an .rmdoc export, e.g. from the desktop app or the cache explorer): "
+        "create_upload(kind=\"rmdoc\"), no title needed. It goes to /Inbox as it is, notebook pages and "
+        "ink included, as a new copy. Ink already in it is not counted as new, but a pull shows all of "
+        "the ink.\n"
+        "A title is optional everywhere: without one, the content's own is used.\n\n"
         "Getting annotations back: when the user says they are done, pull_document(doc_id). It fetches "
         "from the tablet, wherever the doc is, and returns only the stretches of page that hold ink, as "
         "image strips. Interpretation into marks starts after the pull, so its result usually says "
@@ -87,7 +93,7 @@ def _since(value: str | None) -> float | None:
 
 @mcp.tool()
 async def push_document(
-    title: str,
+    title: str | None = None,
     html: str | None = None,
     markdown: str | None = None,
     pdf_base64: str | None = None,
@@ -95,15 +101,17 @@ async def push_document(
     ready_selector: str | None = None,
     layout: str = "pages",
 ) -> dict:
-    """Upload content to /Inbox on the tablet. Returns doc_id (keep it), tablet path and parts.
+    """Upload content to /Inbox on the tablet. Returns {doc_id, title, tablet_paths, layout}; keep doc_id.
 
     Pass exactly one of markdown, html, url (a public page) or pdf_base64. Markdown, HTML and URLs
     are rendered to one tall scrolling page, the layout the tablet works best with; very long
     content continues on more tall pages of the same doc (see create_upload for choosing where). A PDF
     keeps its own pages, so pass one only when no source exists, and only a small one: every byte
-    goes through your context. Files and anything over ~50 KB go through create_upload.
-    ready_selector (HTML, url) waits for a CSS selector before rendering: JS-drawn charts, Mermaid.
-    layout (PDFs): "pages" or "tall", as for create_upload.
+    goes through your context. Files, .rmdoc exports and anything over ~50 KB go through
+    create_upload. Without a title, the content's own is used (the first # heading, <title> or
+    <h1>, the PDF's title). ready_selector (markdown, HTML, url) waits for a CSS selector before
+    rendering: JS-drawn charts, Mermaid; it is refused for a PDF. layout (PDFs only): "pages" or
+    "tall", as for create_upload.
     """
     result = await get_bridge().push_document(
         title,
@@ -111,12 +119,10 @@ async def push_document(
         markdown=markdown,
         pdf=base64.b64decode(pdf_base64) if pdf_base64 else None,
         url=url,
-        ready_selector=ready_selector,
+        options=Options(ready_selector=ready_selector, layout=layout),
         source_kind="artifact" if html else None,
-        layout=layout,
     )
-    out = {"doc_id": result.doc_id, "tablet_path": result.tablet_paths, "parts": result.parts}
-    return {**out, "layout": result.layout} if result.layout else out
+    return asdict(result)
 
 
 def _first(value: str | None) -> str:
@@ -143,14 +149,17 @@ def request_base_url(request) -> str:
 
 
 @mcp.tool()
-async def create_upload(title: str, ctx: Context, kind: str = "pdf", ready_selector: str | None = None,
-                        layout: str = "pages") -> dict:
+async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf",
+                        ready_selector: str | None = None, layout: str = "pages") -> dict:
     """A one-time URL to send a file already on disk from a shell, so its bytes never pass through your
     context. For content you already hold (an export, text you wrote), use push_document.
 
     kind is what you will send: "markdown" or "html" (UTF-8; rendered to one tall page, preferred),
-    or "pdf" (the default; keeps its pages, for files that only exist as PDF). ready_selector (HTML)
-    waits for a CSS selector before rendering.
+    or "pdf" (the default; keeps its pages, for files that only exist as PDF), or "rmdoc" (a
+    tablet document export, pushed as it is with its pages and ink). Without a title, the
+    content's own is used, as push_document does (an .rmdoc's name on the tablet).
+    ready_selector (markdown, HTML) waits for a CSS selector before rendering; it is refused for
+    pdf and rmdoc.
 
     Pages of rendered content: one tall page up to ~5 m, then more tall pages of the same doc, cut at
     the best place below the limit: an element with data-break="prefer", else an h2, an h3, a gap
@@ -158,22 +167,20 @@ async def create_upload(title: str, ctx: Context, kind: str = "pdf", ready_selec
     an answer key or an appendix, and a block with break-inside: avoid (and every image, figure,
     table row and pre) is never cut. The response's "layout" lists the cuts made.
 
-    Run the returned "command" with <file> replaced by the path. curl prints push_document's JSON:
-    keep its doc_id for pull_document. On an error it prints {"detail": ...}: 415 means the file
-    does not match kind (ask again with the right kind), 410 that the URL expired or was used
-    (ask for a new one). Other failures can be retried with the same URL until it expires
-    (expires_in_s). If the shell cannot reach the URL, use push_document instead.
-
     layout (PDFs only): "pages" (default) keeps the PDF's pages. "tall" joins them into one tall
     page, cropping margins and running headers/footers (page numbers), for a document that flows
     as one text and was only cut into pages by an export or a print. Not for slides, scans, forms
     or papers whose pages stand on their own. The server keeps the pages when the PDF does not
     fit (pages of different widths, no text layer) and says why in the response's "layout".
+
+    Run the returned "command" with <file> replaced by the path. curl prints push_document's JSON
+    ({doc_id, title, tablet_paths, layout}): keep its doc_id for pull_document. On an error it prints
+    {"detail": ...}: 415 means the file does not match kind (ask again with the right kind), 400
+    that it does but cannot be used, 410 that the URL expired (ask for a new one). Other failures
+    (a timeout, 409 still pushing, 502 the reMarkable cloud) can be retried with the same command
+    until the URL expires (expires_in_s): once an upload went through, the URL returns its result
+    again instead of pushing twice. If the shell cannot reach the URL, use push_document instead.
     """
-    if layout not in ("pages", "tall"):
-        return {"error": 'layout must be "pages" or "tall"'}
-    if layout == "tall" and kind != "pdf":
-        return {"error": 'layout="tall" applies to PDFs; markdown and HTML always become one tall page'}
     settings = get_settings()
     try:
         request = ctx.request_context.request
@@ -183,10 +190,10 @@ async def create_upload(title: str, ctx: Context, kind: str = "pdf", ready_selec
     if not base:
         return {"error": "No base URL for uploads: set PUBLIC_URL, or call this over HTTP."}
     try:
-        token, grant = get_uploads().create(title, kind, ready_selector)
+        token, grant = get_uploads().create(title, kind, Options(ready_selector=ready_selector, layout=layout))
     except ValueError as e:
         return {"error": str(e)}
-    url = f"{base}/upload/{token}" + ("?layout=tall" if layout == "tall" else "")
+    url = f"{base}/upload/{token}"
     return {
         "upload_url": url,
         "command": f"curl -sS --fail-with-body -T <file> '{url}'",

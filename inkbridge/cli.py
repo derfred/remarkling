@@ -16,25 +16,26 @@ from .config import get_settings
 
 
 async def _push(args) -> None:
+    from .core import sources
     from .core.pipeline import get_bridge
 
     bridge = get_bridge()
     try:
         if args.source.startswith(("http://", "https://")):
-            result = await bridge.push_document(args.title, url=args.source, ready_selector=args.ready_selector)
+            options = sources.Options(ready_selector=args.ready_selector, layout=args.layout)
+            result = await bridge.push_document(args.title, url=args.source, options=options)
         else:
             path = Path(args.source)
             data = path.read_bytes()
-            title = args.title or path.stem
-            suffix = path.suffix.lower()
-            if suffix == ".pdf":
-                result = await bridge.push_document(title, pdf=data, source_ref=str(path), layout=args.layout)
-            elif suffix in (".md", ".markdown", ".txt"):
-                result = await bridge.push_document(title, markdown=data.decode(), source_ref=str(path))
-            else:
-                result = await bridge.push_document(
-                    title, html=data.decode(), ready_selector=args.ready_selector, source_ref=str(path)
-                )
+            try:
+                source = sources.from_bytes(data, filename=path.name)
+            except sources.WrongKind:
+                source = sources.from_bytes(data, "html")  # other text files are taken as HTML
+            options = sources.Options(
+                ready_selector=args.ready_selector if "ready_selector" in source.takes else None, layout=args.layout)
+            result = await bridge.push_document(
+                args.title, source=source, options=options, default_title=path.stem, source_ref=str(path),
+            )
         print(json.dumps(asdict(result), indent=2))
     finally:
         await bridge.aclose()

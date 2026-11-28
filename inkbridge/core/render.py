@@ -158,14 +158,6 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
     return cuts
 
 
-@dataclass
-class RenderedPart:
-    doc_id: str  # rm-xxxxxx or rm-xxxxxx.N
-    pdf: bytes
-    part: int  # 0 when not split
-    parts: int
-
-
 def markdown_to_html(markdown: str, title: str) -> str:
     md = MarkdownIt("commonmark", {"html": True, "linkify": False, "typographer": True}).enable(
         ["table", "strikethrough"]

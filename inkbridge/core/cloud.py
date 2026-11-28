@@ -108,6 +108,19 @@ def pdf_content(page_count: int) -> dict:
     }
 
 
+def pdf_files(pdf: bytes) -> dict[str, bytes]:
+    """A PDF document's files, named relative to its UUID, for `upload_document`."""
+    import pymupdf
+
+    with pymupdf.open(stream=pdf, filetype="pdf") as d:
+        pages = d.page_count
+    return {
+        ".content": json.dumps(pdf_content(pages)).encode(),
+        ".pdf": pdf,
+        ".pagedata": b"\n".join([b"Blank"] * pages),
+    }
+
+
 DOC_TYPE = "80000000"
 FILE_TYPE = "0"
 # The cloud rejects new v3 root indexes; document indexes stay v3 (hash of the sorted entry hashes).
@@ -316,6 +329,7 @@ class CloudTransport:
         self.client = client or httpx.AsyncClient(timeout=60)
         self._user_token: str | None = None
         self._lock = asyncio.Lock()
+        self.retry_delays: tuple[float, ...] = (1.0, 4.0)  # between attempts at a failed request
         self.cache = BlobCache(cache)
         # doc index hash -> (index, metadata) for the entries of the last listed root.
         self._doc_cache: dict[str, tuple[Index, dict]] = {}
@@ -341,16 +355,31 @@ class CloudTransport:
         return self._user_token
 
     async def _request(self, method: str, path: str, **kw) -> httpx.Response:
+        """A sync API request: a 401 refreshes the user token once; a network error or a 5xx is
+        retried after each of `retry_delays`. Every request is safe to repeat: blobs are content
+        addressed and a root swap checks the generation."""
         token = self._user_token or await self._refresh_user_token()
-        for attempt in range(2):
-            headers = {"Authorization": f"Bearer {token}", **kw.pop("headers", {})}
-            r = await self.client.request(method, f"{self.sync_host}{path}", headers=headers, **kw)
-            if r.status_code == 401 and attempt == 0:
-                token = await self._refresh_user_token()
-                kw["headers"] = {k: v for k, v in headers.items() if k != "Authorization"}
+        extra = kw.pop("headers", {})
+        refreshed = False
+        delays = iter(self.retry_delays)
+        while True:
+            headers = {"Authorization": f"Bearer {token}", **extra}
+            try:
+                r = await self.client.request(method, f"{self.sync_host}{path}", headers=headers, **kw)
+            except httpx.TransportError as e:
+                if (delay := next(delays, None)) is None:
+                    raise
+                log.warning("cloud request failed; retrying", extra={"method": method, "path": path, "error": str(e)})
+                await asyncio.sleep(delay)
+                continue
+            if r.status_code == 401 and not refreshed:
+                token, refreshed = await self._refresh_user_token(), True
+                continue
+            if r.status_code >= 500 and (delay := next(delays, None)) is not None:
+                log.warning("cloud error; retrying", extra={"method": method, "path": path, "status": r.status_code})
+                await asyncio.sleep(delay)
                 continue
             return r
-        return r
 
     @property
     def notifications_enabled(self) -> bool:
@@ -669,25 +698,28 @@ class CloudTransport:
             location=location,
         )
 
-    async def upload_pdf(self, pdf: bytes, visible_name: str, folder: str) -> str:
-        import pymupdf
+    async def upload_document(self, files: dict[str, bytes], visible_name: str, folder: str,
+                              metadata: dict | None = None) -> str:
+        """Upload a new document under `folder`; returns its UUID.
 
+        `files` are named relative to the document's UUID (".pdf", ".content", "/<page>.rm"): see
+        `pdf_files`, or an .rmdoc's files, strokes included. The .metadata is made here, over
+        `metadata` (what an .rmdoc had); device-local state (.local) is left out.
+        """
         folder_uuid = await self.ensure_folder(folder)
-        with pymupdf.open(stream=pdf, filetype="pdf") as d:
-            pages = d.page_count
         doc_uuid = new_uuid()
-        files = {
-            f"{doc_uuid}.metadata": json.dumps(document_metadata(visible_name, folder_uuid)).encode(),
-            f"{doc_uuid}.content": json.dumps(pdf_content(pages)).encode(),
-            f"{doc_uuid}.pdf": pdf,
-            f"{doc_uuid}.pagedata": b"\n".join([b"Blank"] * pages),
-        }
+        named = {doc_uuid + n: b for n, b in files.items() if not n.endswith((".local", ".metadata"))}
+        meta = {**(metadata or {}), **document_metadata(visible_name, folder_uuid)}
+        named[f"{doc_uuid}.metadata"] = json.dumps(meta).encode()
 
         async def mutate(root: Index):
-            root.put(await self._upload_doc_files(doc_uuid, files))
+            root.put(await self._upload_doc_files(doc_uuid, named))
 
         await self._commit(mutate)
         return doc_uuid
+
+    async def upload_pdf(self, pdf: bytes, visible_name: str, folder: str) -> str:
+        return await self.upload_document(pdf_files(pdf), visible_name, folder)
 
     async def download(self, doc: RemoteDoc) -> RmDoc:
         _, _, root = await self.get_root()
