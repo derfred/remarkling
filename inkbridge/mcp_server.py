@@ -19,51 +19,18 @@ MAX_IMAGES = 10
 mcp = MCPServer(
     name="Ink Bridge",
     instructions=(
-        "Ink Bridge puts documents on the user's reMarkable tablet and brings back their handwritten "
-        "markup.\n\n"
-        "Layout: the tablet works best with one tall scrolling page, which the server renders from "
-        "markdown or HTML. A PDF is passed through with its own pages, so never make a PDF from content "
-        "that has a source: send the source and let the server render it. Send a PDF only when a PDF is "
-        "all there is (a paper, a scan, a file the user gave you). If that PDF is one flowing text that "
-        "an export or a print cut into pages, send it with layout=\"tall\" to have the server join "
-        "the pages; not for slides, scans, forms or papers whose pages stand on their own. Rendered "
-        "content that is very long (over ~5 m) continues on a second tall page of the same doc; in "
-        "HTML, break-before: page starts a new page, data-break=\"prefer\" marks where a long text "
-        "should continue if it has to, and break-inside: avoid keeps a block on one page.\n\n"
-        "Sending (each way returns a doc_id; keep it, every later call needs it):\n"
-        "- Text you wrote: push_document(markdown=...).\n"
-        "- A Claude Docs doc (a claude.ai/artifact link can be one: your artifact tools say so): not "
-        "through your artifact tools (they return its viewer, not its content), and not the docs read "
-        "tool (it returns fragment XML, several times larger than the text). Export the tab with the "
-        "docs export tool as markdown (not html, which comes unstyled; not pdf); its bytes_b64 is the "
-        "markdown in base64. A result with saved_to instead of bytes_b64: your client already wrote the "
-        "decoded file there; send that path with create_upload(title, \"markdown\") and decode nothing. "
-        "In your context: decode it yourself as you write the text into "
-        "push_document(markdown=...). No tool decodes it for you without you typing the base64 out "
-        "first, which costs a third more than the text, and one wrong character corrupts it. Saved to a "
-        "file by your client instead: decode it there in a shell (bytes_b64 of the JSON, base64 -d) and "
-        "send that file with create_upload(title, \"markdown\"), never through your context.\n"
-        "- Another artifact: its HTML (CSS and assets inlined), or its markdown.\n"
-        "- A file on disk (one the user gave you, or a result your client saved to a file): with a shell, "
-        "create_upload(title, kind) and run the curl command it returns, with <file> replaced by the path; "
-        "the doc_id is in curl's output. Without a shell, or if the URL is unreachable from it, pass "
-        "markdown or HTML to push_document. create_upload saves context only when the bytes are already "
-        "on disk: content already in your context goes to push_document; over ~50 KB, write the text you "
-        "would have passed to a file and upload that.\n"
-        "- A tablet document (an .rmdoc export, e.g. from the desktop app or the cache explorer): "
-        "create_upload(kind=\"rmdoc\"), no title needed. It goes to /Inbox as it is, notebook pages and "
-        "ink included, as a new copy. Ink already in it is not counted as new, but a pull shows all of "
-        "the ink.\n"
-        "A title is optional everywhere: without one, the content's own is used.\n\n"
-        "Getting annotations back: when the user says they are done, pull_document(doc_id). It fetches "
-        "from the tablet, wherever the doc is, and returns only the stretches of page that hold ink, as "
-        "image strips. Interpretation into marks starts after the pull, so its result usually says "
-        "\"pending\": read the marks from the strips yourself, and say where each one is by quoting the "
-        "printed text it is written on or beside. Call get_annotations later for the server's marks. "
-        "get_annotations returns what was last pulled without contacting the tablet. document_status "
-        "and list_documents show whether a doc has new ink, without pulling.\n\n"
-        "poll_now, list_returned and list_inbox serve the Outbox flow, which needs no conversation; you "
-        "rarely need them. If a pull fails, tell the user the error rather than retrying it."
+        "Ink Bridge puts documents on the user's reMarkable tablet and brings back their handwriting.\n\n"
+        "Send sources, not PDFs: the server renders markdown and HTML to tall scrolling pages, the "
+        "layout the tablet works best with. Send a PDF only when nothing else exists (a paper, a scan, "
+        "a file the user gave you).\n\n"
+        "Sending (keep the doc_id it returns):\n"
+        "- Content in your context: push_document(markdown=... or html=...).\n"
+        "- A file on disk, with a shell: create_upload(kind) and run its curl command. This is the way "
+        "that saves your context, as the bytes never pass through it; for anything over ~50 KB, write "
+        "it to a file first and send it this way.\n"
+        "- An .rmdoc export: create_upload(kind=\"rmdoc\").\n\n"
+        "Getting ink back: when the user says they are done, pull_document(doc_id). If a pull fails, "
+        "tell the user the error; don't retry."
     ),
 )
 
@@ -101,17 +68,18 @@ async def push_document(
     ready_selector: str | None = None,
     layout: str = "pages",
 ) -> dict:
-    """Upload content to /Inbox on the tablet. Returns {doc_id, title, tablet_paths, layout}; keep doc_id.
+    """Put content in /Inbox on the tablet. Returns {doc_id, title, tablet_paths, layout}; keep doc_id.
 
-    Pass exactly one of markdown, html, url (a public page) or pdf_base64. Markdown, HTML and URLs
-    are rendered to one tall scrolling page, the layout the tablet works best with; very long
-    content continues on more tall pages of the same doc (see create_upload for choosing where). A PDF
-    keeps its own pages, so pass one only when no source exists, and only a small one: every byte
-    goes through your context. Files, .rmdoc exports and anything over ~50 KB go through
-    create_upload. Without a title, the content's own is used (the first # heading, <title> or
-    <h1>, the PDF's title). ready_selector (markdown, HTML, url) waits for a CSS selector before
-    rendering: JS-drawn charts, Mermaid; it is refused for a PDF. layout (PDFs only): "pages" or
-    "tall", as for create_upload.
+    Exactly one of markdown, html, url (a public page) or pdf_base64 (small PDFs only; files go
+    through create_upload). title is optional: the content's own is used.
+
+    Rendered content is one tall page, continuing on more pages of the same doc past ~5 m. In HTML,
+    break-before: page starts a new page, data-break="prefer" marks a good place to continue, and
+    break-inside: avoid keeps a block together. ready_selector waits for a CSS selector before
+    rendering (JS charts, Mermaid).
+
+    layout (PDFs): "tall" joins the pages of one flowing text that an export or print cut up; not
+    for slides, scans or forms. The result's layout says what was done.
     """
     result = await get_bridge().push_document(
         title,
@@ -151,35 +119,16 @@ def request_base_url(request) -> str:
 @mcp.tool()
 async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf",
                         ready_selector: str | None = None, layout: str = "pages") -> dict:
-    """A one-time URL to send a file already on disk from a shell, so its bytes never pass through your
-    context. For content you already hold (an export, text you wrote), use push_document.
+    """A one-time URL to send a file already on disk from a shell, so its bytes skip your context. Run
+    the returned command with <file> replaced by the path; it prints push_document's result.
 
-    kind is what you will send: "markdown" or "html" (UTF-8; rendered to one tall page, preferred),
-    or "pdf" (the default; keeps its pages, for files that only exist as PDF), or "rmdoc" (a
-    tablet document export, pushed as it is with its pages and ink). Without a title, the
-    content's own is used, as push_document does (an .rmdoc's name on the tablet).
-    ready_selector (markdown, HTML) waits for a CSS selector before rendering; it is refused for
-    pdf and rmdoc.
+    kind: "markdown" or "html" (rendered; preferred), "pdf" (default), or "rmdoc" (a tablet export,
+    pushed as it is, ink included; ink it already has is not counted as new). title, ready_selector
+    and layout as for push_document.
 
-    Pages of rendered content: one tall page up to ~5 m, then more tall pages of the same doc, cut at
-    the best place below the limit: an element with data-break="prefer", else an h2, an h3, a gap
-    between blocks. In HTML, break-before: page (or data-break="page") always starts a new page, for
-    an answer key or an appendix, and a block with break-inside: avoid (and every image, figure,
-    table row and pre) is never cut. The response's "layout" lists the cuts made.
-
-    layout (PDFs only): "pages" (default) keeps the PDF's pages. "tall" joins them into one tall
-    page, cropping margins and running headers/footers (page numbers), for a document that flows
-    as one text and was only cut into pages by an export or a print. Not for slides, scans, forms
-    or papers whose pages stand on their own. The server keeps the pages when the PDF does not
-    fit (pages of different widths, no text layer) and says why in the response's "layout".
-
-    Run the returned "command" with <file> replaced by the path. curl prints push_document's JSON
-    ({doc_id, title, tablet_paths, layout}): keep its doc_id for pull_document. On an error it prints
-    {"detail": ...}: 415 means the file does not match kind (ask again with the right kind), 400
-    that it does but cannot be used, 410 that the URL expired (ask for a new one). Other failures
-    (a timeout, 409 still pushing, 502 the reMarkable cloud) can be retried with the same command
-    until the URL expires (expires_in_s): once an upload went through, the URL returns its result
-    again instead of pushing twice. If the shell cannot reach the URL, use push_document instead.
+    Errors print {"detail": ...}: 415 wrong kind, 400 unusable file, 410 expired, so ask for a new
+    URL. Anything else (timeout, 409, 502): run the same command again; a URL that already pushed
+    returns its result instead of pushing twice.
     """
     settings = get_settings()
     try:
@@ -207,10 +156,8 @@ async def poll_now() -> dict:
     """Pull every document the user moved to /Outbox, note new ink on tracked documents, then
     interpret the handwriting where enabled. For a document you pushed, prefer pull_document.
 
-    Returns {"pulled": [...], "failed": [...], "changed": [...]}; "changed" lists tracked docs whose
-    ink changed since the last poll and is not yet pulled. A pulled doc's "interpretation" is done, pending, failed
-    or off; its strips are available from get_annotations either way. A failed doc carries the stage,
-    error, attempt count and retry_at (epoch seconds); it is retried then, or as soon as it changes.
+    Returns {pulled, failed, changed}: "changed" are tracked docs with new ink not yet pulled; a
+    failed doc carries its error and retry_at (epoch seconds).
     """
     return asdict(await get_bridge().poll())
 
@@ -227,8 +174,8 @@ async def list_returned(since: str | None = None) -> list[dict]:
 async def get_annotations(doc_id: str) -> list:
     """State and feedback JSON for a document plus its annotated page strips, as last pulled.
 
-    Does not contact the tablet: for ink added since, use pull_document. The strips and highlights are there as soon as the doc is pulled; marks, notes and summary once
-    "interpretation" is "done". A doc that failed to pull carries "failure" with the error.
+    Offline (for newer ink, pull_document). Strips come with the pull; marks, notes and summary once
+    "interpretation" is "done". A doc that failed to pull carries "failure".
     """
     return _annotations(doc_id)
 
