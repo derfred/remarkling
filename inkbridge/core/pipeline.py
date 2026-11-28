@@ -18,15 +18,15 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from ..config import Settings, get_settings
-from . import render
+from . import render, sources
 from .interpret import Interpreter, slice_strips
 from .overlay import overlay
 from .store import Doc, Store, now, open_store
 from .cloud import CloudTransport, RemoteDoc
 from .rmdoc import RmDoc
+from .sources import PushError, Source
 from .trilium import Trilium
 
 log = logging.getLogger(__name__)
@@ -34,10 +34,11 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class PushResult:
-    doc_id: str
+    """What every push returns (MCP, /push, /upload, the CLI): asdict() of it is the JSON."""
+
+    doc_id: str  # the ID for every later call; a split doc's parts share it
     title: str
     tablet_paths: list[str]
-    parts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -223,39 +224,66 @@ class InkBridge:
         markdown: str | None = None,
         pdf: bytes | None = None,
         url: str | None = None,
+        rmdoc: bytes | None = None,
+        source: Source | None = None,
         ready_selector: str | None = None,
+        default_title: str | None = None,
         source_kind: str | None = None,
         source_ref: str | None = None,
     ) -> PushResult:
-        given = [k for k, v in {"html": html, "markdown": markdown, "pdf": pdf, "url": url}.items() if v]
-        if len(given) != 1:
-            raise ValueError("pass exactly one of html, markdown, pdf or url")
-        kind = given[0]
-        title = (title or "").strip() or _default_title(url) or "Untitled"
+        """Put content in the Inbox: a `source`, or exactly one of html, markdown, pdf, url, rmdoc.
+
+        Every kind runs the same steps: resolve the title (given, else from the content, else
+        `default_title`, else "Untitled"), mint a doc ID, let the source prepare its parts, record
+        them as "pushing", upload each, and mark it "pushed". If an upload fails, the parts already
+        on the tablet are trashed and the records dropped, so a retry starts clean. Refused input
+        raises `PushError` (`WrongKind` for bytes of another kind).
+        """
+        source = source or sources.from_args(html=html, markdown=markdown, pdf=pdf, url=url, rmdoc=rmdoc)
+        if ready_selector and not source.takes_ready_selector:
+            raise PushError(f"ready_selector does not apply to {source.kind}: it waits for a page to render")
+        title = sources.resolve_title(title, source, default_title)
         base_id = self.store.mint_id()
+        parts = await source.prepare(base_id, title, ready_selector=ready_selector, settings=self.settings)
 
-        if kind == "pdf":
-            parts = [render.RenderedPart(base_id, render.passthrough_pdf(pdf, base_id, title), 0, 1)]
-        else:
-            if kind == "markdown":
-                html = render.markdown_to_html(markdown, title)
-            parts = await render.render_tall_pdfs(
-                base_id, title, html=html if kind != "url" else None, url=url, ready_selector=ready_selector
-            )
-
-        paths = []
+        # Recorded before the upload: a crash part-way leaves a visible record that holds the ID,
+        # and a doc that reached the tablet is still found by the ID in its name.
+        docs = []
         for part in parts:
-            name = render.tablet_title(title, part.doc_id, part.part, part.parts)
-            rm_uuid = await self.transport.upload_pdf(part.pdf, name, self.settings.inbox_folder)
             d = self.doc_dir(part.doc_id)
-            render.write(d / "original.pdf", part.pdf)
-            self.store.upsert(Doc(
-                doc_id=part.doc_id, base_id=base_id, title=title,
-                source_kind=source_kind or kind, source_ref=source_ref or url,
-                rm_uuid=rm_uuid, status="pushed", pushed_at=now(), dir=str(d),
-            ))
-            paths.append(f"/{self.settings.inbox_folder}/{name}")
-        return PushResult(base_id, title, paths, [p.doc_id for p in parts])
+            render.write(d / "original.pdf", part.original_pdf)
+            for name, data in part.keep.items():
+                render.write(d / name, data)
+            docs.append(self.store.upsert(Doc(
+                doc_id=part.doc_id, base_id=base_id, title=title, source_kind=source_kind or source.kind,
+                source_ref=source_ref or source.ref, status="pushing", dir=str(d),
+                ink_seen=part.ink, ink_pulled=part.ink,
+            )))
+        uploaded: list[str] = []
+        try:
+            for part, doc in zip(parts, docs):
+                rm_uuid = await self.transport.upload_document(
+                    part.files, part.name, self.settings.inbox_folder, metadata=part.metadata)
+                uploaded.append(rm_uuid)
+                self._set(doc, rm_uuid=rm_uuid, status="pushed", pushed_at=now())
+        except Exception:
+            log.exception("push failed; undoing it", extra={"doc_id": base_id, "uploaded": len(uploaded)})
+            await self._undo_push(docs, uploaded)
+            raise
+        log.info("pushed", extra={"doc_id": base_id, "kind": source.kind, "parts": len(parts)})
+        return PushResult(base_id, title, [f"/{self.settings.inbox_folder}/{p.name}" for p in parts])
+
+    async def _undo_push(self, docs: list[Doc], uploaded: list[str]) -> None:
+        """Take a failed push back: trash what reached the tablet, drop the records and files."""
+        for rm_uuid in uploaded:
+            try:
+                await self.transport.trash(rm_uuid)
+            except Exception:
+                log.exception("could not trash a part of a failed push", extra={"rm_uuid": rm_uuid})
+        for doc in docs:
+            self.store.delete(doc.doc_id)
+            if doc.path:
+                shutil.rmtree(doc.path, ignore_errors=True)
 
     # --- pull -------------------------------------------------------------------------------
     # A pull downloads a document from the Outbox, renders its ink over the original, saves the
@@ -389,7 +417,12 @@ class InkBridge:
 
     def _identify(self, remote: RemoteDoc, rmdoc: RmDoc, known: Doc | None) -> Doc:
         """The stored doc a download belongs to: by the ID stamped into its PDF, else by the ID in
-        its tablet name, else by its reMarkable UUID; a new external doc if none matches."""
+        its tablet name, else by its reMarkable UUID; a new external doc if none matches.
+
+        A doc already tracked under this reMarkable UUID wins: a pushed .rmdoc can carry the ID of
+        the doc it was exported from in its PDF."""
+        if known and known.rm_uuid == remote.uuid and known.source_kind != "external":
+            return known
         doc_id = (render.read_id(rmdoc.pdf) if rmdoc.pdf else None) or render.id_from_title(remote.name)
         doc = self._get(doc_id) or known
         if doc is None:
@@ -689,14 +722,6 @@ async def _file_lock(path: Path):
             yield
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def _default_title(url: str | None) -> str | None:
-    if not url:
-        return None
-    p = urlparse(url)
-    tail = p.path.rstrip("/").rsplit("/", 1)[-1]
-    return f"{p.netloc} {tail}".strip() if tail else p.netloc
 
 
 _bridge: InkBridge | None = None

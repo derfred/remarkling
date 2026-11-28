@@ -194,13 +194,16 @@ def test_update_and_tracked(store):
 
 def test_upload_grants(store):
     store.upload_create("h1", "Spec", "pdf", None, 1.0, 100.0)
-    assert store.upload_claim("h1", 50.0) is True
-    assert store.upload_claim("h1", 51.0) is False  # claimed
+    assert store.upload_claim("h1", 50.0, 0.0) is True
+    assert store.upload_claim("h1", 51.0, 0.0) is False  # claimed
+    assert store.upload_claim("h1", 51.0, 50.5) is True  # the claim at 50 went stale
     store.upload_release("h1")
-    assert store.upload_claim("h1", 101.0) is False  # expired
-    assert store.upload_claim("h1", 52.0) is True
-    store.upload_done("h1", "rm-aaaaaa")
+    assert store.upload_claim("h1", 101.0, 0.0) is False  # expired
+    assert store.upload_claim("h1", 52.0, 0.0) is True
+    store.upload_done("h1", "rm-aaaaaa", {"doc_id": "rm-aaaaaa"})
     store.upload_release("h1")  # pushed something: stays claimed
-    assert store.upload_get("h1")["doc_id"] == "rm-aaaaaa" and store.upload_get("h1")["claimed_at"] == 52.0
-    assert store.upload_claim("nope", 1.0) is False and store.upload_get("nope") is None
+    row = store.upload_get("h1")
+    assert row["doc_id"] == "rm-aaaaaa" and row["claimed_at"] == 52.0 and row["result"] == '{"doc_id": "rm-aaaaaa"}'
+    assert store.upload_claim("h1", 60.0, 59.0) is False  # done: never claimed again
+    assert store.upload_claim("nope", 1.0, 0.0) is False and store.upload_get("nope") is None
     assert store.upload_prune(100.0) == 0 and store.upload_prune(101.0) == 1
