@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 
 
 def _env(name: str, default: str = "") -> str:
@@ -43,13 +44,19 @@ class Settings:
     poll_interval_s: int = field(default_factory=lambda: int(_env("POLL_INTERVAL_S", "60")))
     # Safety-net poll while the websocket is up, in case a notification is lost.
     poll_fallback_s: int = field(default_factory=lambda: int(_env("POLL_FALLBACK_S", "900")))
-    # Postgres: postgresql://user:pass@host:5432/db (libpq options as query parameters).
+    data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", "./data")))
+    # Document store: postgres://user:pass@host/db, sqlite:///relative.db or sqlite:////abs/path.db.
+    # Empty means SQLite at DATA_DIR/inkbridge.sqlite3. See store.open_store().
     database_url: str = field(default_factory=lambda: _env("DATABASE_URL"))
     # How long events and ink versions are kept: how far back a change cursor or a `since` can reach.
     retention_days: int = field(default_factory=lambda: int(_env("RETENTION_DAYS", "90")))
     # The poller indexes the text of the whole library ("off" stops it); larger PDFs are left out.
     text_index: bool = field(default_factory=lambda: _env("TEXT_INDEX", "on").lower() not in ("off", "0", "false", "no"))
     text_index_max_mb: float = field(default_factory=lambda: float(_env("TEXT_INDEX_MAX_MB", "80")))
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "inkbridge.sqlite3"
 
 
 @lru_cache

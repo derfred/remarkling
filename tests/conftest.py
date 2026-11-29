@@ -7,37 +7,19 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+
 SCHEMA = "inkbridge_test"
 
 
-@pytest.fixture(scope="session")
-def database() -> str:
-    """The server tests run on: a Postgres that TEST_DATABASE_URL names. They use only the schema
+def empty_postgres(url: str) -> str:
+    """The URL of an empty database on the server at TEST_DATABASE_URL: tests use only the schema
     SCHEMA in it, and drop that."""
-    url = os.environ.get("TEST_DATABASE_URL")
-    if not url:
-        pytest.exit("TEST_DATABASE_URL is not set: the tests need a Postgres (see README, Local setup)", 2)
-    return url
-
-
-@pytest.fixture
-def db_url(database) -> str:
-    """The URL of an empty database."""
     import psycopg
 
-    with psycopg.connect(database, autocommit=True) as conn:
+    with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
         conn.execute(f"CREATE SCHEMA {SCHEMA}")
-    return database + ("&" if "?" in database else "?") + "options=" + quote(f"-csearch_path={SCHEMA}")
-
-
-@pytest.fixture
-def store(db_url):
-    from inkbridge.core.store import Store
-
-    s = Store(db_url)
-    yield s
-    s.close()
+    return url + ("&" if "?" in url else "?") + "options=" + quote(f"-csearch_path={SCHEMA}")
 
 
 @pytest.fixture
@@ -55,17 +37,24 @@ def tablet(cloud_fake):
 
 
 @pytest.fixture
-def bridge(cloud_fake, store, monkeypatch):
+def bridge(cloud_fake, tmp_path, monkeypatch):
     """The bridge every entry point uses, on a fake cloud."""
     from fakes import transport
     from inkbridge import config
     from inkbridge.core import pipeline
+    from inkbridge.core.store import PostgresStore, SQLiteStore
 
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("PUBLIC_URL", "https://ink.test")
     config.get_settings.cache_clear()
+    if url := os.environ.get("TEST_DATABASE_URL"):
+        store = PostgresStore(empty_postgres(url))
+    else:
+        store = SQLiteStore(":memory:")
     b = pipeline.InkBridge(config.get_settings(), store, transport(cloud_fake, store))
     monkeypatch.setattr(pipeline, "_bridge", b)
     yield b
+    store.close()
     config.get_settings.cache_clear()
 
 

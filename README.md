@@ -44,7 +44,7 @@ inkbridge/
     pens.py        # per-pen stroke width and opacity from pressure, speed, tilt
     pagetext.py    # typed text layout; where text-anchored ink goes
     templates.py   # lined, grid and dotted page templates, redrawn from their names
-    store.py       # everything remembered, + cache, in Postgres (DATABASE_URL); schema migrations
+    store.py       # everything remembered, + cache: SQLiteStore or PostgresStore, chosen by DATABASE_URL
     explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
     pipeline.py    # InkBridge: search, push, update, transcripts, changes; what every entry point calls
   guide.md         # the HTTP API for agents, served at /api/guide
@@ -66,13 +66,11 @@ deploy/jsonnet/    # Kubernetes objects as a jsonnet library; VERSION = the rele
 uv sync                          # creates .venv from uv.lock, dev group included
 uv run playwright install chromium
 uv run inkbridge register <code> # code from my.remarkable.com/device/desktop/connect
-docker run -d --name remarkling-pg -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
-cp .env.example .env             # fill in RM_DEVICE_TOKEN and DATABASE_URL
-export TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/postgres
+cp .env.example .env             # fill in RM_DEVICE_TOKEN
 uv run inkbridge push spec.html
 uv run inkbridge serve           # the HTTP API and MCP on :8000
 uv run inkbridge poller          # the change feed and the text index
-uv run pytest
+uv run pytest                    # SQLite; with TEST_DATABASE_URL (a Postgres URL), Postgres as well
 (cd web && npm ci && npm run build)  # the cache explorer UI at /ui/; the tests don't need it
 ```
 
@@ -199,31 +197,43 @@ library and moves the pin when a new release appears.
   Non-secret settings go in the library's `env`. `MCP_ALLOWED_HOSTS` defaults to `host` (if set) plus the Service's in-cluster names.
   Env is read only at start, so restart the Deployments after a credential changes.
 - **Postgres.** By default `DATABASE_URL` comes from the Secret `postgres-app`, key `uri`: what
-  CloudNativePG generates for a Cluster named `postgres`. Point `database` at another Secret to
-  change that. Nothing is kept on disk: documents are read from the cloud as they are asked for.
+  CloudNativePG generates for a Cluster named `postgres`. Point `database` at another Secret, or
+  set it to `null` for SQLite, which also needs `storage: { persistent: true }`.
+- **Files** (`DATA_DIR`): nothing but the SQLite file, if that is the store. Documents are read from
+  the cloud as they are asked for.
 
-Two Deployments, `<name>` (the server) and `<name>-poller`, that share only the database. Both roll
+With Postgres, two Deployments, `<name>` (the server) and `<name>-poller`, that share only the database. Both roll
 over: a new version replaces the old one only after it has been ready for 60 s without a break
 (`rollout.minReadySeconds`). One that does not start, or crashes soon after, leaves the old one
 serving, and after 5 minutes the rollout is marked as failed (`kubectl rollout status`, and Flux with
 `wait: true`). Ready means, for the server, that the database answers (`/readyz`), and for the poller
 that it opened it and runs. The reMarkable cloud is not part of it, so an outage there blocks nothing.
-`/healthz` is liveness only.
+`/healthz` is liveness only. With SQLite, server and poller are one pod that shares the file, and the
+old pod is stopped before the new one starts (`Recreate`).
 
 For about a minute both versions run. The change feed admits one writer, and migrations keep older
 releases working (below), so that is safe.
 
 Everything remembered (pushes, events, ink versions, transcripts, contexts, the text index) lives in the
-Postgres database `DATABASE_URL` names; its tables are created on start.
+database `DATABASE_URL` names; its tables are created on start:
+
+| `DATABASE_URL`                          | Store                                         |
+| --------------------------------------- | --------------------------------------------- |
+| unset or empty                          | SQLite at `DATA_DIR/inkbridge.sqlite3`        |
+| `sqlite:///relative/path.db`            | SQLite, relative to the working directory     |
+| `sqlite:////absolute/path.db`           | SQLite, absolute path (four slashes)          |
+| `postgresql://user:pass@host:5432/db`   | Postgres (`postgres://` too; libpq options as query parameters) |
 
 The same store also holds a `cache` table: the cloud transport keeps the root, document index,
 metadata and content blobs there, keyed by hash and pruned to what the current root references, so
-the server and poller share them and a restart does not refetch the whole library.
+the server and poller share them and a restart does not refetch the whole library. A SQLite file
+must sit on the data volume, so both containers see the same one, and then the volume has to be
+persistent. Switching does not migrate existing rows.
 
 Schema changes are migrations: `SCHEMA` in `store.py` is the v0.2.1 baseline, and `MIGRATIONS` is an
 append-only list of SQL steps applied in order on start, each once and in its own transaction, with
-the count applied kept in `schema_version`. They run under an advisory lock, so a server and poller
-starting together don't race. To change the schema, append a step (and update `Doc`/`_COLUMNS`); never
+the count applied kept in `schema_version`. Both backends run the same steps; Postgres under an
+advisory lock, SQLite under `BEGIN IMMEDIATE`, so a server and poller starting together don't race. To change the schema, append a step (and update `Doc`/`_COLUMNS`); never
 edit one that has shipped.
 
 A release can be rolled back without touching the database: it runs on a newer schema (with a warning)

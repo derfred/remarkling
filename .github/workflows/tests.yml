@@ -68,3 +68,6 @@ jobs:
           "$RUNNER_TEMP/jsonnet" -J deploy/jsonnet -e '
             local r = import "main.libsonnet";
             r.objects(r.config { host: "ci.example.com" })' > /dev/null
+          "$RUNNER_TEMP/jsonnet" -J deploy/jsonnet -e '
+            local r = import "main.libsonnet";
+            r.objects(r.config { database: null, storage+: { persistent: true } })' > /dev/null

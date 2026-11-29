@@ -1,4 +1,5 @@
 .git
+data
 tests
 **/__pycache__
 .env*

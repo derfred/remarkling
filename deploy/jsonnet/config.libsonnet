@@ -25,24 +25,34 @@
   // Set it when the proxy in front rewrites the host without forwarding it.
   publicUrl: null,
 
-  // Every key of this Secret becomes an env var of both (see
+  // Every key of this Secret becomes an env var of both containers (see
   // inkbridge/config.py). Credentials: RM_DEVICE_TOKEN. Created by the platform.
   secretName: 'remarkling-secrets',
 
   // Postgres: DATABASE_URL from this Secret and key (the CloudNativePG
-  // `<cluster>-app` Secret).
+  // `<cluster>-app` Secret). null: no DATABASE_URL, i.e. SQLite on the volume.
   database: { secretName: 'postgres-app', key: 'uri' },
 
-  // Plain, non-secret settings, as env vars of server and poller, e.g.
+  // Plain, non-secret settings, as env vars of both containers, e.g.
   // { RETENTION_DAYS: '180' }. They win over
   // keys of the same name in `secretName`. Poller knobs: RM_NOTIFICATIONS_URL
   // (cloud websocket; 'off' for timer polling), POLL_FALLBACK_S, POLL_INTERVAL_S,
   // TEXT_INDEX ('off'), TEXT_INDEX_MAX_MB.
   env: {},
 
-  // A new pod must be ready for minReadySeconds without a break before it
-  // replaces the old one; a rollout that gets nowhere in
+  // DATA_DIR: the SQLite file when `database` is null, which needs
+  // persistent: true; nothing with Postgres.
+  storage: {
+    persistent: false,  // persistent: true makes a PersistentVolumeClaim `claimName`
+    size: '1Gi',  // the claim's request
+    claimName: 'remarkling-data',
+    storageClass: null,  // null: the cluster's default class
+  },
+
+  // With Postgres, a new pod must be ready for minReadySeconds without a break
+  // before it replaces the old one; a rollout that gets nowhere in
   // progressDeadlineSeconds is marked as failed, and the old pod stays.
+  // (SQLite: one pod at a time, so the old one is stopped first.)
   rollout: {
     minReadySeconds: 60,
     progressDeadlineSeconds: 300,

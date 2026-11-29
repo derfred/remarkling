@@ -41,7 +41,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM mcr.microsoft.com/playwright/python:v${PLAYWRIGHT_VERSION}-noble
 
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1 \
+ENV PYTHONUNBUFFERED=1 DATA_DIR=/data \
     PATH=/app/.venv/bin:$PATH
 
 # The venv's python symlinks into /opt/uv-python and script shebangs point at /app/.venv,

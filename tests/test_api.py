@@ -26,11 +26,11 @@ async def test_ready_means_the_database_answers(client, monkeypatch):
 
 def test_a_server_that_cannot_use_its_database_does_not_start(monkeypatch):
     monkeypatch.setattr(pipeline, "_bridge", None)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "mysql://h/db")
     config.get_settings.cache_clear()
     from inkbridge.api import create_app
 
-    with pytest.raises(ValueError, match="DATABASE_URL is not set"):
+    with pytest.raises(ValueError, match="DATABASE_URL must be"):
         with TestClient(create_app()):
             pass
     config.get_settings.cache_clear()

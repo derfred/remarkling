@@ -5,13 +5,13 @@ import pytest
 
 from inkbridge import uploads
 from inkbridge.core.sources import Options
-from inkbridge.core.store import Store
+from inkbridge.core.store import SQLiteStore
 from inkbridge.uploads import UploadError, Uploads, token_hash
 
 
 @pytest.fixture
-def grants(store):
-    return Uploads(store)
+def grants(tmp_path):
+    return Uploads(SQLiteStore(tmp_path / "s.db"))
 
 
 def test_grant_round_trip_single_use_and_release(grants):
@@ -69,21 +69,21 @@ def test_only_the_token_hash_is_stored(grants):
     assert row["token_hash"] == token_hash(token) and token not in str(row)
 
 
-def test_survives_a_restart(db_url):
-    token, _ = Uploads(Store(db_url)).create("Spec")
-    after_restart = Uploads(Store(db_url))
+def test_survives_a_restart(tmp_path):
+    token, _ = Uploads(SQLiteStore(tmp_path / "s.db")).create("Spec")
+    after_restart = Uploads(SQLiteStore(tmp_path / "s.db"))
     assert after_restart.claim(token).title == "Spec"
     with pytest.raises(UploadError):
-        Uploads(Store(db_url)).claim(token)
+        Uploads(SQLiteStore(tmp_path / "s.db")).claim(token)
 
 
-def test_concurrent_claims_admit_one(db_url):
-    token, _ = Uploads(Store(db_url)).create("Spec")
+def test_concurrent_claims_admit_one(tmp_path):
+    token, _ = Uploads(SQLiteStore(tmp_path / "s.db")).create("Spec")
     results = []
 
     def claim():
         try:
-            Uploads(Store(db_url)).claim(token)
+            Uploads(SQLiteStore(tmp_path / "s.db")).claim(token)
             results.append("ok")
         except UploadError:
             results.append("refused")
