@@ -170,7 +170,7 @@ def test_typed_text_renders_with_styles():
     words = out[0].get_text()
     for s in ("Plan", "• Ship beta", "☑ Book room", "Grüße"):
         assert s.replace(" ", " ", 1) in words or s in words, s
-    assert r.text() == ["Plan\nShip beta\nBook room\nGrüße"]
+    assert r._pages[0].text.plain == "Plan\nShip beta\nBook room\nGrüße"
     # The heading is set larger than the body text.
     sizes = {s["text"].strip(): s["size"] for b in out[0].get_text("dict")["blocks"] for ln in b["lines"]
              for s in ln["spans"]}
@@ -233,10 +233,10 @@ def test_template_names_from_pagedata():
     assert [p.template_drawn for p in Renderer(doc).pages] == [True, False]
 
 
-def test_highlights_and_pen_colors():
+def test_ink_of_a_page():
     page = rm_page([line([(0, 100), (10, 110)], color=si.PenColor.RED),
                     line([(0, 200), (100, 200)], tool=si.Pen.HIGHLIGHTER_2, color=si.PenColor.HIGHLIGHT)],
                    [("blast radius", (-300, 130, 200, 20))])
     r = Renderer(notebook([page]))
-    assert r.pen_colors() == ["red"]
-    assert r.highlights() == [{"text": "blast radius", "color": "yellow"}]
+    assert [s.color_name for s in r.ink(1).strokes if not s.highlighter] == ["red"]
+    assert [(h.text, h.color) for h in r.ink(1).highlights] == [("blast radius", "yellow")]

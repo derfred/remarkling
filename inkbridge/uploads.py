@@ -84,16 +84,11 @@ class Uploads:
         row = self.store.upload_get(h)
         if row is None:
             raise UploadError(403, "invalid upload URL")
-        # Grants made before options were kept hold only a ready_selector.
-        options = (Options.from_json(row["options"]) if row.get("options")
-                   else Options(ready_selector=row["ready_selector"]))
-        grant = Grant(row["title"], row["kind"], options, row["expires_at"], h,
-                      json.loads(row.get("options") or "{}").get("target") or {},
-                      json.loads(row["result"]) if row.get("result") else None)
+        grant = Grant(row["title"], row["kind"], Options.from_json(row["options"]), row["expires_at"], h,
+                      json.loads(row["options"] or "{}").get("target") or {},
+                      json.loads(row["result"]) if row["result"] else None)
         if claimed or grant.result is not None:
             return grant
-        if row["doc_id"] is not None:  # done before results were kept
-            raise UploadError(410, f"upload URL already used, for {row['doc_id']}")
         if row["expires_at"] <= t:
             raise UploadError(410, "upload URL expired; ask for a new one with create_upload")
         raise UploadError(409, "an upload to this URL is still being pushed; retry in a minute")

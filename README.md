@@ -51,7 +51,7 @@ inkbridge/
   routes.py        # the HTTP API under /api
   mcp_server.py    # search, read, push, create_upload, update, transcribe, remove, changes
   uploads.py       # one-time upload URLs, grants in the store (create_upload -> PUT /upload/<token>)
-  api.py           # the app: routes.py, /push, /upload, /healthz, /api/cache, /ui + MCP at /mcp (no auth of its own)
+  api.py           # the app: routes.py, /upload, /healthz, /api/cache, /ui + MCP at /mcp (no auth of its own)
   files.py         # download names and headers
   web/             # built cache explorer UI (from web/ at the repo root; not in git)
   poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index
@@ -235,7 +235,7 @@ infrastructure's job, outside this repo, so it can differ per realm and per path
 
 | Realm   | Paths                                                     | Typical clients                     |
 | ------- | --------------------------------------------------------- | ----------------------------------- |
-| API     | `/api/`, `/push` (and `/docs`, `/openapi.json`)           | agents, scripts, web UI, Shortcuts  |
+| API     | `/api/` (and `/docs`, `/openapi.json`)                    | agents, scripts, web UI, Shortcuts  |
 | MCP     | `/mcp`                                                    | claude.ai connector, in-cluster agents |
 | upload  | `/upload/<token>`                                         | agents' shells (`curl -T`), via `create_upload` |
 | public  | `/healthz`, `/`, `/ui/`                                   | probes; the UI's static files (no data) |
@@ -261,10 +261,10 @@ Without either, the app is open to the internet or to every pod in the cluster.
 
 ## iPhone Shortcut (M6)
 
-- **Send to reMarkable**: Show in Share Sheet for URLs and files; POST `https://<host>/push` as a form
+- **Send to reMarkable**: Show in Share Sheet for URLs and files; POST `https://<host>/api/docs` as a form
   with `url` or `file` (and optional `title`), same credentials. A file is a PDF, HTML, Markdown or
   `.rmdoc`, told apart by its bytes, type and name, and at most `UPLOAD_MAX_MB`. The answer is
-  `{doc_id, title, tablet_paths, ...}`. `/push` is `POST /api/docs` under its old name.
+  `{doc_id, title, tablet_paths, ...}`.
 
 ## Cache explorer
 
@@ -390,10 +390,10 @@ in `InkBridge.push_document`, synchronously, within the request:
    after its old ID.
 4. **Prepare**, the one step per kind: render markdown, HTML and URLs to one doc of tall pages (see
    below); add a footer to a PDF, joining its pages first with `layout="tall"`; carry over an
-   `.rmdoc`'s files. Every part's PDF is stamped with its doc ID.
-5. **Record** each part as `pushing`, **upload** it to `/Inbox` or the folder given, mark it `pushed`. Cloud requests are
-   retried on network errors and 5xx. If an upload still fails, the parts already on the tablet are
-   trashed and the records dropped, so a retry starts clean.
+   `.rmdoc`'s files. Its PDF is stamped with the doc ID.
+5. **Record** it as `pushing`, **upload** it to `/Inbox` or the folder given, mark it `pushed`. Cloud requests are
+   retried on network errors and 5xx. If the upload still fails, the record is
+   dropped, so a retry starts clean.
 
 The answer is always `{doc_id, title, tablet_paths, layout, uuid, ink_version}`: `layout` says how the
 pages came out (see below), `null` for an `.rmdoc`. `replaces` and `context` are kept with the document,

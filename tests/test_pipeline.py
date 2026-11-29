@@ -1,10 +1,10 @@
 import pytest
 
-from inkbridge.core import sources
 from inkbridge.core.cloud import CloudError
 from inkbridge.core.library import Ambiguous, BadRequest, Conflict, NotFound
 from inkbridge.core.pipeline import Target
 from inkbridge.core.sources import Options, PushError, WrongKind
+from inkbridge.core.store import Doc
 from rmfixtures import line, notebook, rm_page, sample_pdf
 
 
@@ -94,11 +94,8 @@ async def test_transcripts_go_stale_with_new_ink(bridge, tablet):
 
 
 async def test_a_push_gone_from_the_tablet_is_still_known(bridge, tablet):
-    from inkbridge.core.store import Doc
-
-    bridge.store.upsert(Doc("rm-abcdef", "rm-abcdef", "Old spec", "pdf", rm_uuid="gone", feedback={"summary": "ok"}))
-    assert await bridge.info("rm-abcdef") == {"doc_id": "rm-abcdef", "name": "Old spec", "on_tablet": False,
-                                              "earlier_feedback": {"summary": "ok"}}
+    bridge.store.upsert(Doc("rm-abcdef", "rm-abcdef", "Old spec", "pdf", rm_uuid="gone"))
+    assert await bridge.info("rm-abcdef") == {"doc_id": "rm-abcdef", "name": "Old spec", "on_tablet": False}
     with pytest.raises(NotFound):
         await bridge.library.get("rm-abcdef")
 
@@ -149,39 +146,46 @@ async def test_options_are_refused_for_kinds_they_do_not_apply_to(bridge):
     assert bridge.store._fetch("SELECT * FROM docs") == []
 
 
-class TwoParts(sources.Source):
-    kind = "pdf"
-
-    async def prepare(self, base_id, title, *, options, settings):
-        from inkbridge.core.cloud import pdf_files
-
-        pdf = sample_pdf()
-        return [sources.Part(f"{base_id}.{i}", f"{title} ({i}/2) · {base_id}.{i}", pdf_files(pdf))
-                for i in (1, 2)]
-
-
 async def test_a_failed_push_is_undone(bridge):
-    t, upload, uploads = bridge.transport, bridge.transport.upload_document, []
+    upload, info_set = bridge.transport.upload_document, bridge.store.info_set
 
-    async def second_fails(*args, **kw):
-        uploads.append(args)
-        if len(uploads) == 2:
-            raise CloudError("PUT root: 503")
-        return await upload(*args, **kw)
+    async def fails(*args, **kw):
+        raise CloudError("PUT root: 503")
 
-    t.upload_document = second_fails
+    bridge.transport.upload_document = fails
     with pytest.raises(CloudError, match="503"):
-        await bridge.push_document("Long", source=TwoParts())
-    assert await bridge.library.list() == [] and len(await bridge.library.list(trashed=True)) == 1
+        await bridge.push_document("Spec", pdf=sample_pdf())
     assert bridge.store._fetch("SELECT * FROM docs") == []
 
-    t.upload_document = upload
-    result = await bridge.push_document("Long", source=TwoParts())
-    assert [d.status for d in bridge.store.parts(result.doc_id)] == ["pushed", "pushed"]
-    assert len(result.tablet_paths) == 2
+    # It reached the tablet, but could not be recorded.
+    def broken(*args, **kw):
+        raise RuntimeError("db down")
+
+    bridge.transport.upload_document, bridge.store.info_set = upload, broken
+    with pytest.raises(RuntimeError):
+        await bridge.push_document("Spec", pdf=sample_pdf(), target=Target(context="x"))
+    assert bridge.store._fetch("SELECT * FROM docs") == []
+    assert await bridge.library.list() == [] and len(await bridge.library.list(trashed=True)) == 1
+
+    bridge.store.info_set = info_set
+    result = await bridge.push_document("Spec", pdf=sample_pdf(), target=Target(context="x"))
+    assert bridge.store.get(result.doc_id).status == "pushed"
+
+
+async def test_documents_split_by_earlier_releases(bridge, tablet):
+    for i in (1, 2):
+        u = await tablet.t.upload_pdf(sample_pdf(), f"Long ({i}/2) · rm-abcdef.{i}", "Inbox")
+        bridge.store.upsert(Doc(f"rm-abcdef.{i}", "rm-abcdef", "Long", "pdf", rm_uuid=u, status="pulled"))
     with pytest.raises(Ambiguous, match="split"):
-        await bridge.info(result.doc_id)
-    assert (await bridge.info(result.doc_id + ".2"))["doc_id"] == result.doc_id + ".2"
+        await bridge.info("rm-abcdef")
+    assert (await bridge.info("rm-abcdef.2"))["doc_id"] == "rm-abcdef.2"
+
+
+async def test_documents_never_pushed_have_no_doc_id(bridge, tablet):
+    u = await tablet.upload(notebook([None]), "Notes")
+    bridge.store.upsert(Doc("ext-12345678", "ext-12345678", "Notes", "external", rm_uuid=u, status="pulled"))
+    info = await bridge.info(u)
+    assert "doc_id" not in info and "pushed" not in info
 
 
 async def test_a_push_is_recorded_before_it_uploads(bridge):

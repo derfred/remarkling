@@ -6,8 +6,8 @@ from inkbridge import config
 from inkbridge.core import pipeline
 from inkbridge.core.explorer import CacheSnapshot
 from inkbridge.core.store import Doc, SQLiteStore
-from inkbridge.core.cloud import CACHE_PREFIX, CloudTransport
-from fakes import FakeCloud, transport
+from inkbridge.core.cloud import CACHE_PREFIX
+from fakes import Client, FakeCloud, transport
 from rmfixtures import sample_pdf
 
 
@@ -16,11 +16,11 @@ async def filled():
     """A store whose cache holds a listed library: Inbox/Spec, Outbox/Notes, plus one trashed doc."""
     store = SQLiteStore(":memory:")
     fake = FakeCloud()
-    t = CloudTransport("device", "https://auth.test", "https://sync.test",
+    t = Client("device", "https://auth.test", "https://sync.test",
                        client=httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)), cache=store)
     spec = await t.upload_pdf(sample_pdf(), "Spec · rm-abcdef", "Inbox")
     notes = await t.upload_pdf(sample_pdf(), "Notes", "Outbox")
-    await t.list_folder("Inbox")
+    await t.listed("Inbox")
     store.upsert(Doc("rm-abcdef", "rm-abcdef", "Spec", "pdf", rm_uuid=spec, status="pushed", pushed_at=1.0))
     yield store, spec, notes
     await t.aclose()
@@ -141,12 +141,12 @@ async def test_sync_fills_the_cache_including_content():
     store = SQLiteStore(":memory:")
     fake = FakeCloud()
     client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
-    writer = CloudTransport("device", "https://auth.test", "https://sync.test", client=client)  # no cache
+    writer = Client("device", "https://auth.test", "https://sync.test", client=client)  # no cache
     await writer.upload_pdf(sample_pdf(), "Spec", "Inbox")
     await writer.upload_pdf(sample_pdf(), "Notes", "Inbox")
 
-    t = CloudTransport("device", "https://auth.test", "https://sync.test", client=client, cache=store)
-    await t.list_folder("Inbox")  # a listing caches indexes and metadata, not .content
+    t = Client("device", "https://auth.test", "https://sync.test", client=client, cache=store)
+    await t.listed("Inbox")  # a listing caches indexes and metadata, not .content
     assert CacheSnapshot(store).summary()["by_kind"]["content"]["count"] == 0
 
     r = await t.sync()

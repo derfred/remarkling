@@ -112,7 +112,7 @@ MIGRATIONS: list[str] = [
     """,
     # 6: the bridge as a bridge. The change feed, ink versions, transcripts, notes on documents and
     # the text index. Interpretation, Trilium filing and the Outbox flow are gone: their columns in
-    # docs stay, unused, with what they held (feedback and trilium_url are still shown).
+    # docs stay, unused, with what they held, and so do rows of external (never pushed) documents.
     """
     CREATE TABLE IF NOT EXISTS feed_state (
       id       INTEGER PRIMARY KEY,                                        -- one row: 1
@@ -191,7 +191,7 @@ _CHUNK = 500
 
 @dataclass
 class Doc:
-    """A pushed document (one part of it, for documents that were split)."""
+    """A pushed document. Long ones were once split into parts: rm-xxxxxx.1, .2, with one base_id."""
 
     doc_id: str
     base_id: str
@@ -199,16 +199,11 @@ class Doc:
     source_kind: str
     source_ref: str | None = None
     rm_uuid: str | None = None
-    status: str = "pushed"  # pushing | pushed; older rows may say pulled, failed or external
+    status: str = "pushed"  # pushing | pushed; anything but pushing means it was uploaded
     pushed_at: float | None = None
-    # Written by releases that interpreted and filed documents; only read now.
-    pulled_at: float | None = None
-    feedback: dict[str, Any] | None = None
-    trilium_url: str | None = None
 
 
 _COLUMNS = [f.name for f in fields(Doc)]
-_JSON_COLUMNS = {"feedback"}
 
 
 class Store(ABC):
@@ -241,7 +236,7 @@ class Store(ABC):
                 return doc_id
 
     def upsert(self, doc: Doc) -> Doc:
-        values = [_to_column(c, getattr(doc, c)) for c in _COLUMNS]
+        values = [getattr(doc, c) for c in _COLUMNS]
         placeholders = ", ".join("?" for _ in _COLUMNS)
         updates = ", ".join(f"{c} = excluded.{c}" for c in _COLUMNS[1:])
         self._execute(
@@ -257,13 +252,10 @@ class Store(ABC):
     def parts(self, base_id: str) -> list[Doc]:
         return self._many("SELECT * FROM docs WHERE base_id = ? ORDER BY doc_id", (base_id,))
 
-    def by_rm_uuid(self, rm_uuid: str) -> Doc | None:
-        return self._one("SELECT * FROM docs WHERE rm_uuid = ?", (rm_uuid,))
-
     def doc_ids(self) -> dict[str, str]:
         """rm_uuid -> doc ID of everything pushed."""
         return {r["rm_uuid"]: r["doc_id"] for r in
-                self._fetch("SELECT rm_uuid, doc_id FROM docs WHERE rm_uuid IS NOT NULL ORDER BY doc_id")}
+                self._fetch("SELECT rm_uuid, doc_id FROM docs WHERE rm_uuid IS NOT NULL AND source_kind <> 'external' ORDER BY doc_id")}
 
     def update(self, doc_id: str, **fields: Any) -> None:
         """Set some columns of one doc, leaving the rest as they are (unlike `upsert`)."""
@@ -273,7 +265,7 @@ class Store(ABC):
         if fields:
             sets = ", ".join(f"{c} = ?" for c in fields)
             self._execute(f"UPDATE docs SET {sets} WHERE doc_id = ?",
-                          [_to_column(c, v) for c, v in fields.items()] + [doc_id])
+                          [*fields.values(), doc_id])
 
     def delete(self, doc_id: str) -> None:
         self._execute("DELETE FROM docs WHERE doc_id = ?", (doc_id,))
@@ -560,8 +552,8 @@ class Store(ABC):
                      "ink": r["ink"]} for r in rows]
         return out
 
-    def with_rm_uuid(self) -> list[Doc]:
-        return self._many("SELECT * FROM docs WHERE rm_uuid IS NOT NULL ORDER BY doc_id", ())
+    def uploaded(self) -> list[Doc]:
+        return self._many("SELECT * FROM docs WHERE rm_uuid IS NOT NULL AND source_kind <> 'external' ORDER BY doc_id", ())
 
     def _one(self, sql: str, params: Sequence[Any]) -> Doc | None:
         rows = self._fetch(sql, params)
@@ -733,16 +725,8 @@ def _statements(script: str) -> list[str]:
     return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
 
 
-def _to_column(name: str, value: Any) -> Any:
-    return json.dumps(value) if name in _JSON_COLUMNS and value is not None else value
-
-
 def _row_to_doc(row: dict[str, Any]) -> Doc:
-    data = {c: row[c] for c in _COLUMNS}
-    for c in _JSON_COLUMNS:
-        if data.get(c):
-            data[c] = json.loads(data[c])
-    return Doc(**data)
+    return Doc(**{c: row[c] for c in _COLUMNS})
 
 
 def _info(row: dict[str, Any]) -> dict[str, Any]:

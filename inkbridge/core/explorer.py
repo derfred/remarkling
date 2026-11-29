@@ -158,10 +158,10 @@ class CacheSnapshot:
 
     def _link_docs(self) -> None:
         self.inkbridge: dict[str, dict[str, Any]] = {}
-        for d in self.store.with_rm_uuid():
+        for d in self.store.uploaded():
             self.inkbridge[d.rm_uuid] = {
-                "doc_id": d.doc_id, "title": d.title, "status": d.status, "source_kind": d.source_kind,
-                "pushed_at": d.pushed_at, "pulled_at": d.pulled_at, "trilium_url": d.trilium_url,
+                "doc_id": d.doc_id, "title": d.title, "status": "pushing" if d.status == "pushing" else "pushed", "source_kind": d.source_kind,
+                "pushed_at": d.pushed_at,
             }
 
     def node_summary(self, node: Node) -> dict[str, Any]:

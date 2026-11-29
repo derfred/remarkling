@@ -163,16 +163,6 @@ class Renderer:
     def pages(self) -> list[PageInfo]:
         return [p.info for p in self._pages]
 
-    def highlights(self) -> list[dict]:
-        return [{"text": h.text, "color": h.color} for p in self._pages for h in p.ink.highlights if h.text.strip()]
-
-    def pen_colors(self) -> list[str]:
-        return sorted({s.color_name for p in self._pages for s in p.ink.strokes if not s.highlighter})
-
-    def text(self) -> list[str]:
-        """Each page's typed text ("" where there is none)."""
-        return [p.text.plain if p.text else "" for p in self._pages]
-
     def number(self, page: int | str) -> int:
         """The 1-based number of a page given by number or ID."""
         for p in self.pages:

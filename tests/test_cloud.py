@@ -7,17 +7,15 @@ from websockets.asyncio.server import serve
 
 from inkbridge.core.cloud import (
     CloudError,
-    CloudTransport,
     Entry,
     Index,
     crc32c,
     default_notifications_url,
     parse_notification,
-    RemoteDoc,
     sha256,
 )
 from inkbridge.core.store import SQLiteStore
-from fakes import FakeCloud
+from fakes import Client, FakeCloud
 from rmfixtures import sample_pdf
 
 
@@ -45,24 +43,23 @@ def test_index_schema3_hash_is_hash_of_entry_hashes():
 def cloud():
     fake = FakeCloud()
     client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
-    return fake, CloudTransport("device", "https://auth.test", "https://sync.test", client=client)
+    return fake, Client("device", "https://auth.test", "https://sync.test", client=client)
 
 
 async def test_upload_list_download_move(cloud):
     fake, t = cloud
     pdf = sample_pdf()
     u = await t.upload_pdf(pdf, "Spec · rm-abcdef", "Inbox")
-    inbox = await t.list_folder("Inbox")
+    inbox = await t.listed("Inbox")
     assert [(d.uuid, d.name) for d in inbox] == [(u, "Spec · rm-abcdef")]
 
-    doc = await t.download(inbox[0])
-    assert doc.pdf == pdf
-    assert doc.content["fileType"] == "pdf"
+    assert await t.file(u, ".pdf") == pdf
+    assert json.loads(await t.file(u, ".content"))["fileType"] == "pdf"
 
     fake.conflict_next = True  # first commit attempt loses a race and is retried
-    await t.move(inbox[0], "Outbox")
-    assert await t.list_folder("Inbox") == []
-    outbox = await t.list_folder("Outbox")
+    await t.move(u, "Outbox")
+    assert await t.listed("Inbox") == []
+    outbox = await t.listed("Outbox")
     assert outbox[0].uuid == u and outbox[0].version != inbox[0].version
     # Folders are created once and reused.
     folders = [e for e in Index.parse(fake.blobs[fake.root]).entries]
@@ -78,14 +75,15 @@ async def test_upload_a_document_s_files_as_a_new_document(cloud):
     files = {n[len(source.uuid):]: b for n, b in source.files.items()}
     u = await t.upload_document(files, "Spec · rm-abcdef", "Inbox", metadata=source.metadata)
     assert u != source.uuid
-    [remote] = await t.list_folder("Inbox")
+    [remote] = await t.listed("Inbox")
     assert (remote.uuid, remote.name) == (u, "Spec · rm-abcdef")
     assert remote.pages == source.ink_pages()  # the cloud reports the same strokes hashes
-    doc = await t.download(remote)
-    assert doc.pdf == source.pdf and doc.content == source.content
-    assert doc.rm_file(source.page_ids()[0]) == source.rm_file(source.page_ids()[0])
-    assert doc.metadata["type"] == "DocumentType" and doc.metadata["parent"] != "elsewhere"
-    assert f"{u}.local" not in doc.files
+    page = f"/{source.page_ids()[0]}.rm"
+    assert await t.file(u, ".pdf") == source.pdf and json.loads(await t.file(u, ".content")) == source.content
+    assert await t.file(u, page) == source.rm_file(source.page_ids()[0])
+    _, index, meta = (await t.entries())[1][u]
+    assert meta["type"] == "DocumentType" and meta["parent"] != "elsewhere"
+    assert index.get(f"{u}.local") is None
 
 
 async def test_server_and_network_errors_are_retried(cloud):
@@ -104,12 +102,12 @@ async def test_server_and_network_errors_are_retried(cloud):
 
     t.client = httpx.AsyncClient(transport=httpx.MockTransport(flaky))
     u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
-    assert failures["left"] == 0 and [d.uuid for d in await t.list_folder("Inbox")] == [u]
+    assert failures["left"] == 0 and [d.uuid for d in await t.listed("Inbox")] == [u]
 
     t.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503)
                                                                if not r.url.path.endswith("/user/new") else inner(r)))
     with pytest.raises(CloudError, match="503"):
-        await t.list_folder("Inbox")  # gives up after the retries
+        await t.listed("Inbox")  # gives up after the retries
 
 
 async def test_user_token_refreshes_on_401(cloud):
@@ -124,13 +122,13 @@ async def test_user_token_refreshes_on_401(cloud):
         return inner(request)
 
     t.client = httpx.AsyncClient(transport=httpx.MockTransport(flaky))
-    await t.list_folder("Inbox")
+    await t.listed("Inbox")
     assert fake.user_token_calls == 2
 
 
 async def test_writes_v4_root_and_v3_doc_indexes():
     fake = FakeCloud(schema="3")  # a legacy root is upgraded on the first write
-    t = CloudTransport("device", "https://auth.test", "https://sync.test",
+    t = Client("device", "https://auth.test", "https://sync.test",
                        client=httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)))
     u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
 
@@ -158,7 +156,7 @@ async def test_lists_root_entries_typed_zero(cloud):
     fake.blobs[fake.root] = data
     t._doc_cache.clear()
 
-    assert [d.uuid for d in await t.list_folder("Inbox")] == [u]
+    assert [d.uuid for d in await t.listed("Inbox")] == [u]
 
 
 def _counting(fake):
@@ -173,7 +171,7 @@ def _counting(fake):
 
 def _transport(fake, store=None, client=None):
     client = client or httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
-    return CloudTransport("device", "https://auth.test", "https://sync.test", client=client, cache=store)
+    return Client("device", "https://auth.test", "https://sync.test", client=client, cache=store)
 
 
 async def test_unchanged_root_costs_one_request():
@@ -181,10 +179,10 @@ async def test_unchanged_root_costs_one_request():
     seen, client = _counting(fake)
     t = _transport(fake, SQLiteStore(":memory:"), client)
     u = await t.upload_pdf(sample_pdf(), "Spec", "Outbox")
-    await t.list_folder("Outbox")
+    await t.listed("Outbox")
 
     seen.clear()
-    assert [d.uuid for d in await t.list_folder("Outbox")] == [u]
+    assert [d.uuid for d in await t.listed("Outbox")] == [u]
     assert seen == [("GET", "/sync/v4/root")]
 
 
@@ -199,12 +197,12 @@ async def test_restart_reads_indexes_from_the_store():
     get_many = store.cache_get_many
     store.cache_get_many = lambda keys: reads.append(len(keys)) or get_many(keys)
     second = _transport(fake, store, client)
-    assert [d.uuid for d in await second.list_folder("Outbox")] == [u]
+    assert [d.uuid for d in await second.listed("Outbox")] == [u]
     assert [p for m, p in seen if p.startswith("/sync/v3/files/")] == []
     # Root index, then the doc indexes in one batch, then their metadata in one batch.
     assert len(reads) == 3
     # Payloads are not cached: a download still goes to the cloud.
-    assert (await second.download((await second.list_folder("Outbox"))[0])).pdf
+    assert await second.file(u, ".pdf")
     assert any(p.startswith("/sync/v3/files/") for m, p in seen)
 
 
@@ -213,13 +211,13 @@ async def test_changed_root_fetches_only_changed_entries():
     ours, tablet = _transport(fake, SQLiteStore(":memory:")), _transport(fake, SQLiteStore(":memory:"))
     for i in range(3):
         await ours.upload_pdf(sample_pdf(), f"Spec {i}", "Outbox")
-    docs = await ours.list_folder("Outbox")
+    docs = await ours.listed("Outbox")
 
     # Another device moves one document into a new folder.
-    await tablet.move(docs[0], "Archive")
+    await tablet.move(docs[0].uuid, "Archive")
 
     before = ours.blob_fetches
-    assert len(await ours.list_folder("Outbox")) == 2
+    assert len(await ours.listed("Outbox")) == 2
     # New root index + the moved doc's index and metadata + the new folder's index and metadata.
     assert ours.blob_fetches - before == 5
 
@@ -228,8 +226,8 @@ async def test_store_keeps_only_blobs_of_the_current_root():
     fake, store = FakeCloud(), SQLiteStore(":memory:")
     t = _transport(fake, store)
     await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
-    await t.move((await t.list_folder("Inbox"))[0], "Outbox")
-    await t.list_folder("Outbox")
+    await t.move((await t.listed("Inbox"))[0].uuid, "Outbox")
+    await t.listed("Outbox")
 
     root_hash, _, root = await t.get_root()
     live = {root_hash}
@@ -249,14 +247,14 @@ async def test_cache_failure_falls_back_to_the_cloud():
     fake = FakeCloud()
     t = _transport(fake, Broken())
     u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
-    assert [d.uuid for d in await t.list_folder("Inbox")] == [u]
+    assert [d.uuid for d in await t.listed("Inbox")] == [u]
 
 
 def test_notifications_url_derived_from_sync_host():
-    t = CloudTransport("device", "https://auth.test", "https://sync.test/")
+    t = Client("device", "https://auth.test", "https://sync.test/")
     assert t.notifications_url == "wss://sync.test/notifications/ws/json/1"
     assert t.notifications_enabled
-    assert not CloudTransport("device", "https://a", "https://s", notifications_url="off").notifications_enabled
+    assert not Client("device", "https://a", "https://s", notifications_url="off").notifications_enabled
     assert default_notifications_url("http://localhost:3000") == "ws://localhost:3000/notifications/ws/json/1"
 
 
@@ -298,64 +296,15 @@ async def test_notifications_websocket_refreshes_token_on_401(cloud):
     assert got == [{"event": "SyncComplete"}, {}]
 
 
-async def test_download_file(cloud):
-    fake, t = cloud
-    pdf = sample_pdf()
-    u = await t.upload_pdf(pdf, "Spec", "Inbox")
-    assert await t.download_file(u, f"{u}.pdf") == pdf
-    assert json.loads(await t.download_file(u, f"{u}.metadata"))["visibleName"] == "Spec"
-    for name in (f"{u}.epub", f"{u}/../x.pdf", "other.pdf"):
-        with pytest.raises(FileNotFoundError):
-            await t.download_file(u, name)
-    with pytest.raises(FileNotFoundError):
-        await t.download_file("missing", "missing.pdf")
-    with pytest.raises(FileNotFoundError):
-        await t.download(RemoteDoc("missing", "", ""))
-
-
-async def test_inspect_reports_ink_location_and_trash(cloud):
-    fake, t = cloud
-    u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
-    [state] = (await t.inspect([u, "missing"])).values()
-    assert state.location == "/Inbox" and state.pages == {} and state.name == "Spec"
-
-    # Ink a page: add "<uuid>/<page>.rm" to the doc's index, as the tablet does.
-    root = Index.parse(fake.blobs[fake.root])
-    entry = root.get(u)
-    index = Index.parse(fake.blobs[entry.hash])
-    rm = b"strokes"
-    fake.blobs[sha256(rm)] = rm
-    index.put(Entry(sha256(rm), "0", f"{u}/page-1.rm", 0, len(rm)))
-    data = index.serialize(u)
-    h = index.hash(data)
-    fake.blobs[h] = data
-    root.put(Entry(h, entry.type, u, len(index.entries), 0))
-    data = root.serialize(".")
-    fake.root = sha256(data)
-    fake.blobs[fake.root] = data
-
-    state = (await t.inspect([u]))[u]
-    assert state.pages == {"page-1": sha256(rm)} and state.version == h
-    assert (await t.list_folder("Inbox"))[0].pages == state.pages
-
-    await t.move(state, "Outbox")
-    moved = (await t.inspect([u]))[u]
-    assert moved.location == "/Outbox" and moved.pages == state.pages and moved.version != state.version
-
-    await t.trash(u)
-    assert await t.inspect([u]) == {}
-    assert await t.list_folder("Outbox") == []
-
-
 async def test_folders_by_path(cloud):
     fake, t = cloud
     u = await t.upload_pdf(sample_pdf(), "Spec", "Work/Notes")
-    assert (await t.inspect([u]))[u].location == "/Work/Notes"
+    assert (await t.listed())[0].location == "/Work/Notes"
     notes = await t.ensure_folder("/Work/Notes/")
     assert await t.ensure_folder("Work/Notes") == notes and await t.ensure_folder("/") == ""
     assert await t.ensure_folder("Notes") != notes  # a folder of that name at the top level is another one
-    await t.move((await t.inspect([u]))[u], "/")
-    assert (await t.inspect([u]))[u].location == "/"
+    await t.move(u, "/")
+    assert (await t.listed())[0].location == "/"
 
 
 async def test_edit_keeps_other_files_and_is_applied_again_after_a_conflict(cloud):

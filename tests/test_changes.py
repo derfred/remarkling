@@ -51,7 +51,7 @@ async def test_events_per_change(bridge, tablet, caplog):
 
     cursor = found["cursor"]
     assert (await bridge.changes(cursor))["events"] == []
-    await tablet.t.move((await tablet.t.inspect([u]))[u], "Work")
+    await tablet.t.move(u, "Work")
     other = await tablet.upload(notebook([None]), "New")
     await bridge.feed.observe()
     found = await bridge.changes(cursor)

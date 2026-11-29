@@ -31,8 +31,8 @@ def test_mcp_endpoint(bridge):
 
 
 async def test_push_rejects_unknown_types(client):
-    assert (await client.post("/push", files={"file": ("x.bin", b"\x00\x01", "application/octet-stream")})).status_code == 415
-    assert (await client.post("/push", data={})).status_code == 400
+    assert (await client.post("/api/docs", files={"file": ("x.bin", b"\x00\x01", "application/octet-stream")})).status_code == 415
+    assert (await client.post("/api/docs", data={})).status_code == 400
 
 
 def _upload_url(ready_selector=None, layout="pages", **kw):
@@ -90,11 +90,11 @@ async def test_upload_and_push_rmdoc(client):
     assert (await client.put(_upload_url(kind="rmdoc", title=""), content=source.to_zip())).json()["title"] == "Notes"
     assert (await client.put(_upload_url(kind="rmdoc"), content=sample_pdf())).status_code == 415
 
-    r = await client.post("/push", files={"file": ("notes.rmdoc", source.to_zip(), "application/octet-stream")})
+    r = await client.post("/api/docs", files={"file": ("notes.rmdoc", source.to_zip(), "application/octet-stream")})
     assert r.status_code == 200, r.text
     assert r.json()["title"] == "Notes"  # the document's own name, not the file's
     # Told apart by its bytes: no file name or type needed.
-    r = await client.post("/push", files={"file": ("shared-file", source.to_zip(), "application/zip")})
+    r = await client.post("/api/docs", files={"file": ("shared-file", source.to_zip(), "application/zip")})
     assert r.status_code == 200, r.text
     assert r.json()["layout"] is None and r.json()["ink_version"] != NO_INK
 
@@ -117,7 +117,7 @@ async def test_push_and_upload_refuse_the_same_way(client):
         ("pdf", "x.pdf", b"plain text", 415),
     ]
     for kind, name, data, status in cases:
-        r = await client.post("/push", files={"file": (name, data, "application/octet-stream")})
+        r = await client.post("/api/docs", files={"file": (name, data, "application/octet-stream")})
         assert r.status_code == status, (name, data, r.text)
         u = await client.put(_upload_url(kind=kind), content=data)
         assert u.status_code == status, (kind, data, u.text)
@@ -127,7 +127,7 @@ async def test_push_and_upload_refuse_the_same_way(client):
 async def test_push_size_limit(client, monkeypatch):
     monkeypatch.setenv("UPLOAD_MAX_MB", "0")
     config.get_settings.cache_clear()
-    r = await client.post("/push", files={"file": ("spec.pdf", sample_pdf(), "application/pdf")})
+    r = await client.post("/api/docs", files={"file": ("spec.pdf", sample_pdf(), "application/pdf")})
     assert r.status_code == 413
 
 
@@ -176,10 +176,10 @@ async def test_upload_with_layout_tall(client):
 async def test_push_with_layout(client):
     from test_joinpdf import paged_pdf
 
-    r = await client.post("/push", files={"file": ("x.pdf", paged_pdf(4), "application/pdf")}, data={"layout": "tall"})
+    r = await client.post("/api/docs", files={"file": ("x.pdf", paged_pdf(4), "application/pdf")}, data={"layout": "tall"})
     assert r.status_code == 200, r.text
     assert r.json()["layout"]["joined"] == 4
-    r = await client.post("/push", files={"file": ("x.pdf", paged_pdf(2), "application/pdf")}, data={"layout": "wide"})
+    r = await client.post("/api/docs", files={"file": ("x.pdf", paged_pdf(2), "application/pdf")}, data={"layout": "wide"})
     assert r.status_code == 400 and "layout must be" in r.json()["detail"]
-    r = await client.post("/push", files={"file": ("x.md", b"# Hi", "text/markdown")}, data={"layout": "tall"})
+    r = await client.post("/api/docs", files={"file": ("x.md", b"# Hi", "text/markdown")}, data={"layout": "tall"})
     assert r.status_code == 400 and "layout does not apply to markdown" in r.json()["detail"]

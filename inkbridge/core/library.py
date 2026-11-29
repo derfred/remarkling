@@ -19,7 +19,7 @@ from .sources import clean_title
 from .store import Store
 
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.I)
-_DOC_ID = re.compile(r"(?:rm-[a-z2-7]{6}(?:\.\d+)?|ext-[0-9a-f]{8})")
+_DOC_ID = re.compile(r"rm-[a-z2-7]{6}(?:\.\d+)?")
 KINDS = ("document", "folder", "notebook", "pdf", "epub")
 SORTS = ("modified", "opened", "name")
 

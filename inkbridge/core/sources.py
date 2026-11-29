@@ -2,7 +2,7 @@
 turns bytes into one.
 
 A push runs the same steps for every kind (see `InkBridge.push_document`); a Source supplies the
-two that differ: what its content says its title is, and the tablet documents ("parts") it
+two that differ: what its content says its title is, and the tablet document (a Part) it
 becomes. `Options` say how, beyond what: each applies to some kinds only (`Source.takes`), and
 one given for a kind it does not apply to is refused. Everything a Source refuses is a `PushError`: `WrongKind` when the bytes are not the kind
 they were sent as (HTTP 415), a plain `PushError` when they are but cannot be used (HTTP 400).
@@ -87,9 +87,8 @@ class Options:
 
 @dataclass
 class Part:
-    """One tablet document a push makes."""
+    """The tablet document a push makes."""
 
-    doc_id: str
     name: str  # its name on the tablet, ending in the doc ID
     files: dict[str, bytes]  # relative to the document's UUID: ".pdf", ".content", "/<page>.rm", ...
     metadata: dict = field(default_factory=dict)  # carried into the new .metadata (rmdoc)
@@ -122,8 +121,8 @@ class Source:
     def title_hint(self) -> str | None:
         return None
 
-    async def prepare(self, base_id: str, title: str, *, options: Options,
-                      settings: Settings) -> list[Part]:
+    async def prepare(self, doc_id: str, title: str, *, options: Options,
+                      settings: Settings) -> Part:
         raise NotImplementedError
 
 
@@ -133,15 +132,15 @@ class _Rendered(Source):
 
     takes = frozenset({"ready_selector"})
 
-    async def _render(self, base_id: str, title: str, options: Options, **content) -> list[Part]:
+    async def _render(self, doc_id: str, title: str, options: Options, **content) -> Part:
         from .cloud import pdf_files
 
         pdf, cuts, areas = await render.render_tall_pdf(
-            base_id, title, ready_selector=options.ready_selector, **content)
+            doc_id, title, ready_selector=options.ready_selector, **content)
         layout = {"layout": "tall", "pages": len(cuts) + 1}
         if cuts:
             layout["cuts"] = [{"at_mm": round(c.at / render.PX_PER_MM), "by": c.by} for c in cuts]
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), areas=areas, layout=layout)]
+        return Part(render.tablet_title(title, doc_id), pdf_files(pdf), areas=areas, layout=layout)
 
 
 @dataclass
@@ -152,8 +151,8 @@ class HtmlSource(_Rendered):
     def title_hint(self) -> str | None:
         return _html_title(self.html)
 
-    async def prepare(self, base_id, title, *, options, settings):
-        return await self._render(base_id, title, options, html=self.html)
+    async def prepare(self, doc_id, title, *, options, settings):
+        return await self._render(doc_id, title, options, html=self.html)
 
 
 @dataclass
@@ -171,8 +170,8 @@ class MarkdownSource(_Rendered):
                 return "".join(c.content for c in inline.children or [] if c.type in ("text", "code_inline"))
         return None
 
-    async def prepare(self, base_id, title, *, options, settings):
-        return await self._render(base_id, title, options, html=render.markdown_to_html(self.markdown, title))
+    async def prepare(self, doc_id, title, *, options, settings):
+        return await self._render(doc_id, title, options, html=render.markdown_to_html(self.markdown, title))
 
 
 @dataclass
@@ -193,8 +192,8 @@ class UrlSource(_Rendered):
         tail = p.path.rstrip("/").rsplit("/", 1)[-1]
         return f"{p.netloc} {tail}".strip() if tail else p.netloc
 
-    async def prepare(self, base_id, title, *, options, settings):
-        return await self._render(base_id, title, options, url=self.url)
+    async def prepare(self, doc_id, title, *, options, settings):
+        return await self._render(doc_id, title, options, url=self.url)
 
 
 @dataclass
@@ -230,7 +229,7 @@ class PdfSource(Source):
         except Exception:
             return None
 
-    async def prepare(self, base_id, title, *, options, settings):
+    async def prepare(self, doc_id, title, *, options, settings):
         from .cloud import pdf_files
 
         pdf, layout = self.pdf, {"layout": "pages"}
@@ -239,8 +238,8 @@ class PdfSource(Source):
 
             joined = await asyncio.to_thread(join_pages, self.pdf)
             pdf, layout = joined.pdf, joined.report()
-        pdf = render.passthrough_pdf(pdf, base_id, title)
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), layout=layout)]
+        pdf = render.passthrough_pdf(pdf, doc_id, title)
+        return Part(render.tablet_title(title, doc_id), pdf_files(pdf), layout=layout)
 
 
 @dataclass
@@ -274,14 +273,14 @@ class RmdocSource(Source):
     def title_hint(self) -> str | None:
         return self.rmdoc.metadata.get("visibleName")
 
-    async def prepare(self, base_id, title, *, options, settings):
+    async def prepare(self, doc_id, title, *, options, settings):
         doc = self.rmdoc
         files = {n[len(doc.uuid):]: b for n, b in doc.files.items()
                  if n.startswith((doc.uuid + ".", doc.uuid + "/")) and not n.endswith((".local", ".metadata"))}
         if doc.pdf:
             # Only the document info changes: pages, and so the strokes over them, stay put.
-            files[".pdf"] = render.stamp_id(doc.pdf, base_id, title)
-        return [Part(base_id, render.tablet_title(title, base_id), files, metadata=doc.metadata)]
+            files[".pdf"] = render.stamp_id(doc.pdf, doc_id, title)
+        return Part(render.tablet_title(title, doc_id), files, metadata=doc.metadata)
 
 
 CLASSES: dict[str, type[Source]] = {

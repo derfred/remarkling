@@ -63,13 +63,6 @@ def test_title_is_optional_and_options_need_a_kind_they_apply_to(grants):
     assert grants.claim(token).options.layout == "tall"
 
 
-def test_grants_from_before_options_keep_their_ready_selector(grants):
-    grants.store._execute(
-        "INSERT INTO uploads (token_hash, title, kind, ready_selector, created_at, expires_at) "
-        "VALUES (?, 'Old', 'html', '#ready', ?, ?)", (token_hash("old"), time.time(), time.time() + 60))
-    assert grants.claim("old").options == Options(ready_selector="#ready")
-
-
 def test_only_the_token_hash_is_stored(grants):
     token, _ = grants.create("Spec")
     [row] = grants.store._fetch("SELECT * FROM uploads")

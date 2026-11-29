@@ -192,8 +192,7 @@ class InkBridge:
             docs = [d for d in ([self.store.get(ref)] if "." in ref else self.store.parts(ref)) if d]
             if not docs:
                 raise
-            return {"doc_id": ref, "name": docs[0].title, "on_tablet": False,
-                    **({"earlier_feedback": docs[0].feedback} if docs[0].feedback else {})}
+            return {"doc_id": ref, "name": docs[0].title, "on_tablet": False}
         return self.reader.info(node, await self.library.nodes())
 
     # --- push ---------------------------------------------------------------------------------
@@ -217,9 +216,9 @@ class InkBridge:
         """Put content on the tablet: a `source`, or exactly one of html, markdown, pdf, url, rmdoc.
 
         Every kind runs the same steps: resolve the title (given, else from the content, else
-        `default_title`, else "Untitled"), mint a doc ID, let the source prepare its parts, record
-        them as "pushing", upload each, and mark it "pushed". If an upload fails, the parts already
-        on the tablet are trashed and the records dropped, so a retry starts clean. Refused input
+        `default_title`, else "Untitled"), mint a doc ID, let the source prepare the tablet's files,
+        record the document as "pushing", upload it, and mark it "pushed". If that fails, what reached the
+        tablet is trashed and the record dropped, so a retry starts clean. Refused input
         raises `PushError` (`WrongKind` for bytes of another kind), as do `options` that do not apply
         to the source's kind.
         """
@@ -232,47 +231,38 @@ class InkBridge:
             return await self._append(target.append_to, source, options)
         replaced = await self.library.get(target.replaces) if target.replaces else None
         title = sources.resolve_title(title, source, default_title)
-        base_id = self.store.mint_id()
-        parts = await source.prepare(base_id, title, options=options, settings=self.settings)
+        doc_id = self.store.mint_id()
+        part = await source.prepare(doc_id, title, options=options, settings=self.settings)
         folder = target.folder if target.folder is not None else self.settings.inbox_folder
 
         # Recorded before the upload: a crash part-way leaves a visible record that holds the ID.
-        docs = [self.store.upsert(Doc(
-            doc_id=part.doc_id, base_id=base_id, title=title, source_kind=source_kind or source.kind,
-            source_ref=source_ref or source.ref, status="pushing",
-        )) for part in parts]
-        uploaded: list[str] = []
+        self.store.upsert(Doc(doc_id=doc_id, base_id=doc_id, title=title, source_kind=source_kind or source.kind,
+                              source_ref=source_ref or source.ref, status="pushing"))
+        uuid = None
         try:
-            for part, doc in zip(parts, docs):
-                rm_uuid = await self.transport.upload_document(part.files, part.name, folder, metadata=part.metadata)
-                uploaded.append(rm_uuid)
-                doc.rm_uuid, doc.status, doc.pushed_at = rm_uuid, "pushed", now()
-                self.store.update(doc.doc_id, rm_uuid=rm_uuid, status="pushed", pushed_at=doc.pushed_at)
-                if replaced is not None or target.context is not None or part.areas:
-                    self.store.info_set(rm_uuid, context=target.context, areas=part.areas or None,
-                                        replaces=replaced.uuid if replaced is not None else None)
+            uuid = await self.transport.upload_document(part.files, part.name, folder, metadata=part.metadata)
+            self.store.update(doc_id, rm_uuid=uuid, status="pushed", pushed_at=now())
+            if replaced is not None or target.context is not None or part.areas:
+                self.store.info_set(uuid, context=target.context, areas=part.areas or None,
+                                    replaces=replaced.uuid if replaced is not None else None)
         except Exception:
-            log.exception("push failed; undoing it", extra={"doc_id": base_id, "uploaded": len(uploaded)})
-            await self._undo_push(docs, uploaded)
+            log.exception("push failed; undoing it", extra={"doc_id": doc_id, "rm_uuid": uuid})
+            await self._undo_push(doc_id, uuid)
             raise
-        log.info("pushed", extra={"doc_id": base_id, "kind": source.kind, "parts": len(parts)})
-        node = await self.library.get(uploaded[0]) if len(parts) == 1 else None
-        if node is not None:
-            self.store.ink_version_put(node.uuid, node.ink_version, node.ink)
+        log.info("pushed", extra={"doc_id": doc_id, "kind": source.kind})
+        node = await self.library.get(uuid)
+        self.store.ink_version_put(uuid, node.ink_version, node.ink)
         where = "/" + "/".join(p for p in folder.split("/") if p)
-        return PushResult(base_id, title, [f"{where.rstrip('/')}/{p.name}" for p in parts],
-                          parts[0].layout if len(parts) == 1 else None, uploaded[0] if len(parts) == 1 else None,
-                          node.ink_version if node is not None else None)
+        return PushResult(doc_id, title, [f"{where.rstrip('/')}/{part.name}"], part.layout, uuid, node.ink_version)
 
-    async def _undo_push(self, docs: list[Doc], uploaded: list[str]) -> None:
-        """Take a failed push back: trash what reached the tablet, drop the records."""
-        for rm_uuid in uploaded:
+    async def _undo_push(self, doc_id: str, uuid: str | None) -> None:
+        """Take a failed push back: trash what reached the tablet, drop the record."""
+        if uuid is not None:
             try:
-                await self.transport.trash(rm_uuid)
+                await self.transport.trash(uuid)
             except Exception:
-                log.exception("could not trash a part of a failed push", extra={"rm_uuid": rm_uuid})
-        for doc in docs:
-            self.store.delete(doc.doc_id)
+                log.exception("could not trash a failed push", extra={"rm_uuid": uuid})
+        self.store.delete(doc_id)
 
     async def _append(self, ref: str, source: Source, options: Options) -> PushResult:
         """Add content as pages at the end of a document."""
@@ -285,7 +275,7 @@ class InkBridge:
         elif ".pdf" in node.files:
             if source.kind == "rmdoc":
                 raise BadRequest("an .rmdoc cannot be added as pages")
-            [part] = await source.prepare(node.doc_id or "added", node.title, options=options, settings=self.settings)
+            part = await source.prepare(node.doc_id or "added", node.title, options=options, settings=self.settings)
             more, areas, layout = part.files[".pdf"], part.areas, part.layout
         else:
             raise BadRequest(f"pages cannot be added to a {node.content.file_type or 'document'} like this")

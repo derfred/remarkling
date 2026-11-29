@@ -107,7 +107,7 @@ async def test_downloads_and_rendering(client, tablet):
 
     from inkbridge.core.rmdoc import RmDoc
 
-    r = await client.post("/push", files={"file": ("spec.pdf", sample_pdf(), "application/pdf")})
+    r = await client.post("/api/docs", files={"file": ("spec.pdf", sample_pdf(), "application/pdf")})
     u = r.json()["uuid"]
     await tablet.ink(u, rm_page([line([(0, 300), (100, 400)])]))
     r = await client.get(f"/api/docs/{u}/rmdoc")

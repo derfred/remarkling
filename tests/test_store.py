@@ -25,13 +25,13 @@ def store(request):
 
 
 def test_round_trip_and_upsert(store):
-    doc = Doc("rm-aaaaaa", "rm-aaaaaa", "Title", "html", pushed_at=1_700_000_000.123456, feedback={"a": [1]})
+    doc = Doc("rm-aaaaaa", "rm-aaaaaa", "Title", "html", pushed_at=1_700_000_000.123456)
     store.upsert(doc)
     assert store.get("rm-aaaaaa") == doc  # float timestamps keep full precision
 
     doc.status, doc.rm_uuid = "pushed", "uuid-1"
     store.upsert(doc)
-    assert store.by_rm_uuid("uuid-1").doc_id == "rm-aaaaaa" and store.doc_ids() == {"uuid-1": "rm-aaaaaa"}
+    assert store.doc_ids() == {"uuid-1": "rm-aaaaaa"}
     assert store.get("missing") is None
     store.update("rm-aaaaaa", title="New")
     assert store.get("rm-aaaaaa").title == "New" and store.get("rm-aaaaaa").rm_uuid == "uuid-1"
@@ -144,7 +144,7 @@ def test_sqlite_adds_columns_to_an_old_table(tmp_path):
                      "VALUES ('rm-old000', 'rm-old000', 'Old', 'pdf', 'pulled')")
     store = SQLiteStore(path)
     old = store.get("rm-old000")
-    assert old.title == "Old" and old.feedback is None
+    assert old.title == "Old"
     old.source_ref = "x"
     store.upsert(old)
     store.close()

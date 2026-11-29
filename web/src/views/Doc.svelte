@@ -85,10 +85,6 @@
           <KVRow label="Status"><InkBadge {ink} /></KVRow>
           <KVRow label="Source">{ink.source_kind}</KVRow>
           <KVRow label="Pushed">{fullTime(ink.pushed_at)}</KVRow>
-          {#if ink.pulled_at}<KVRow label="Pulled">{fullTime(ink.pulled_at)}</KVRow>{/if}
-          {#if ink.trilium_url}
-            <KVRow label="Trilium"><a class="text-accent" href={ink.trilium_url} target="_blank" rel="noopener">Open note</a></KVRow>
-          {/if}
         </KV>
       {/if}
 

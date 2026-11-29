@@ -98,8 +98,8 @@ async def test_rmdoc_parts_keep_strokes_and_stamp_the_pdf(tmp_path):
 
     source = rmdoc(sample_pdf(), [rm_page([line([(0, 300), (10, 310)])])], name="Old")
     source.files[f"{source.uuid}.local"] = b"{}"
-    [part] = await RmdocSource(source).prepare("rm-new234", "New", options=sources.Options(), settings=Settings(data_dir=tmp_path))
-    assert part.doc_id == "rm-new234" and part.name == "New · rm-new234"
+    part = await RmdocSource(source).prepare("rm-new234", "New", options=sources.Options(), settings=Settings(data_dir=tmp_path))
+    assert part.name == "New · rm-new234"
     assert read_id(part.files[".pdf"]) == "rm-new234"
     assert set(part.files) == {".pdf", ".content", f"/{source.page_ids()[0]}.rm"}  # no .local, no .metadata
     assert part.metadata["visibleName"] == "Old"

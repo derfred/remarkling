@@ -161,11 +161,6 @@ class Reader:
         doc = self.store.get(node.doc_id) if node.doc_id else None
         if doc is not None:
             out["pushed"] = {"at": iso(doc.pushed_at), "kind": doc.source_kind, "source": doc.source_ref}
-            # From releases that interpreted and filed documents.
-            if doc.feedback and "summary" in doc.feedback:
-                out["earlier_feedback"] = doc.feedback
-            if doc.trilium_url:
-                out["trilium_url"] = doc.trilium_url
         return out
 
     @staticmethod

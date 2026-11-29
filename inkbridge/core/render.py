@@ -306,6 +306,5 @@ def passthrough_pdf(pdf: bytes, doc_id: str, title: str) -> bytes:
     return stamp_id(data, doc_id, title)
 
 
-def tablet_title(title: str, doc_id: str, part: int = 0, parts: int = 1) -> str:
-    suffix = f" ({part}/{parts})" if parts > 1 else ""
-    return f"{title}{suffix} · {doc_id}"
+def tablet_title(title: str, doc_id: str) -> str:
+    return f"{title} · {doc_id}"

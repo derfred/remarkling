@@ -20,29 +20,14 @@ import time
 import uuid as uuid_lib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Protocol, Sequence
 
 import httpx
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from .rmdoc import RmDoc
-
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class RemoteDoc:
-    uuid: str
-    name: str
-    parent: str  # folder UUID, "" for root
-    # The document index's blob hash: changes whenever the document changes (opened, moved, inked).
-    version: str = ""
-    last_modified: float = 0.0
-    # Page ID -> blob hash of its .rm file: the ink. Changes only when strokes do, unlike `version`.
-    pages: dict[str, str] = field(default_factory=dict)
-    location: str = ""  # folder path on the tablet, "/" for the top level, e.g. "/Inbox"
 
 
 class Cache(Protocol):
@@ -188,12 +173,6 @@ class Index:
 
     def put(self, entry: Entry) -> None:
         self.entries = [e for e in self.entries if e.id != entry.id] + [entry]
-
-
-def ink_pages(doc_uuid: str, index: Index) -> dict[str, str]:
-    """Page ID -> hash of the page's strokes file ("<uuid>/<page>.rm") in a document index."""
-    prefix = doc_uuid + "/"
-    return {e.id[len(prefix):-3]: e.hash for e in index.entries if e.id.startswith(prefix) and e.id.endswith(".rm")}
 
 
 def sha256(data: bytes) -> str:
@@ -655,39 +634,6 @@ class CloudTransport:
         await self._commit(mutate)
         return folder_uuid
 
-    async def list_folder(self, name: str) -> list[RemoteDoc]:
-        root_hash, _, root = await self.get_root()
-        docs = await self._all_docs(root_hash, root)
-        folder = await self._folder_uuid(name, docs)
-        if folder is None:
-            return []
-        return [await self._remote(e, m, "/" + "/".join(_segments(name))) for e, m in docs
-                if m.get("parent") == folder and m.get("type") == "DocumentType"]
-
-    async def inspect(self, uuids: Iterable[str]) -> dict[str, RemoteDoc]:
-        """The current state of the given documents, wherever they are: version, ink, location.
-
-        Documents deleted or in the trash are missing from the result. Costs one request (the root)
-        while nothing changed, and only the changed indexes otherwise, as listing does.
-        """
-        wanted = set(uuids)
-        root_hash, _, root = await self.get_root()
-        docs = await self._all_docs(root_hash, root)
-        meta = {e.id: m for e, m in docs}
-        return {e.id: await self._remote(e, m, location(m, meta)) for e, m in docs if e.id in wanted}
-
-    async def _remote(self, e: Entry, m: dict, location: str) -> RemoteDoc:
-        index, _ = await self._doc(e)  # in memory after a listing
-        return RemoteDoc(
-            uuid=e.id,
-            name=m.get("visibleName", ""),
-            parent=m.get("parent", ""),
-            version=e.hash,
-            last_modified=int(m.get("lastModified", "0") or 0) / 1000,
-            pages=ink_pages(e.id, index),
-            location=location,
-        )
-
     async def upload_document(self, files: dict[str, bytes], visible_name: str, folder: str,
                               metadata: dict | None = None) -> str:
         """Upload a new document under `folder`; returns its UUID.
@@ -708,40 +654,10 @@ class CloudTransport:
         await self._commit(mutate)
         return doc_uuid
 
-    async def upload_pdf(self, pdf: bytes, visible_name: str, folder: str) -> str:
-        return await self.upload_document(pdf_files(pdf), visible_name, folder)
-
-    async def download(self, doc: RemoteDoc) -> RmDoc:
-        _, _, root = await self.get_root()
-        entry = root.get(doc.uuid)
-        if entry is None:
-            raise FileNotFoundError(f"document {doc.uuid} not found")
-        index, _ = await self._doc(entry)
-        blobs = await asyncio.gather(*(self.get_blob(e.hash, e.id) for e in index.entries))
-        return RmDoc(uuid=doc.uuid, files={e.id: b for e, b in zip(index.entries, blobs)})
-
-    async def download_file(self, doc_uuid: str, name: str) -> bytes:
-        check_file_name(doc_uuid, name)
-        _, _, root = await self.get_root()
-        entry = root.get(doc_uuid)
-        if entry is None:
-            raise FileNotFoundError(f"document {doc_uuid} not found")
-        index, _ = await self._doc(entry)
-        file = index.get(name)
-        if file is None:
-            raise FileNotFoundError(f"document {doc_uuid} has no file {name}")
-        return await self.get_blob(file.hash, file.id)
-
-    async def move(self, doc: RemoteDoc, folder: str) -> None:
-        await self._set_parent(doc.uuid, await self.ensure_folder(folder))
-
     async def trash(self, doc_uuid: str) -> None:
         """Move a document to the tablet's trash, from where the user can restore it."""
-        await self._set_parent(doc_uuid, "trash")
-
-    async def _set_parent(self, doc_uuid: str, parent: str) -> None:
         async def change(index: Index, meta: dict):
-            return {"parent": parent}, {}
+            return {"parent": "trash"}, {}
 
         await self.edit(doc_uuid, change)
 

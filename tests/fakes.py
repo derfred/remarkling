@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from uuid import uuid4
 
 import httpx
 
-from inkbridge.core.cloud import CloudTransport, Index, sha256
+from inkbridge.core.cloud import CloudTransport, Index, location, pdf_files, sha256
 
 
 class FakeCloud:
@@ -50,9 +51,46 @@ class FakeCloud:
         return httpx.Response(404)
 
 
-def transport(fake: FakeCloud, store=None) -> CloudTransport:
-    client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
-    t = CloudTransport("device", "https://auth.test", "https://sync.test", client=client, cache=store)
+@dataclass
+class Listed:
+    uuid: str
+    name: str
+    version: str
+    location: str
+    pages: dict[str, str]  # page ID -> .rm hash
+
+
+class Client(CloudTransport):
+    """The client, with what only tests do."""
+
+    async def upload_pdf(self, pdf: bytes, name: str, folder: str) -> str:
+        return await self.upload_document(pdf_files(pdf), name, folder)
+
+    async def move(self, u: str, folder: str) -> None:
+        parent = await self.ensure_folder(folder)
+
+        async def change(index, meta):
+            return {"parent": parent}, {}
+
+        await self.edit(u, change)
+
+    async def file(self, u: str, name: str) -> bytes:
+        entry = (await self.entries())[1][u][1].get(u + name)
+        return await self.get_blob(entry.hash, entry.id)
+
+    async def listed(self, folder: str | None = None) -> list[Listed]:
+        """The documents on the tablet, or those in a folder."""
+        root, entries = await self.entries()
+        metas = {u: m for u, (_, _, m) in entries.items()}
+        out = [Listed(u, m["visibleName"], e.hash, location(m, metas),
+                      {f.id[len(u) + 1:-3]: f.hash for f in index.entries if f.id.endswith(".rm")})
+               for u, (e, index, m) in entries.items() if m["type"] == "DocumentType" and m["parent"] != "trash"]
+        return [d for d in out if folder in (None, d.location.lstrip("/"))]
+
+
+def transport(fake: FakeCloud, store=None, client=None) -> Client:
+    client = client or httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
+    t = Client("device", "https://auth.test", "https://sync.test", client=client, cache=store)
     t.retry_delays = ()
     return t
 
@@ -64,7 +102,7 @@ class Tablet:
         self.t = transport(fake)
 
     async def content(self, u: str) -> dict:
-        return json.loads(await self.t.download_file(u, f"{u}.content"))
+        return json.loads(await self.t.file(u, ".content"))
 
     async def edit(self, u: str, files: dict[str, bytes] | None = None, content: dict | None = None, **meta) -> None:
         """Files are named relative to the document: "/<page>.rm"."""

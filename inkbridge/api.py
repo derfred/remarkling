@@ -3,7 +3,7 @@
 The app does no authentication: whoever can reach it can use it. Access control belongs to the
 infrastructure in front of it (ingress auth, NetworkPolicy, a mesh), split by path:
   /mcp                       MCP realm (claude.ai connector)
-  /api/, /push                API realm (agents, scripts, web UI, Shortcuts)
+  /api/                       API realm (agents, scripts, web UI, Shortcuts)
   /upload/<token>             upload realm: the one-time token is the credential (see uploads.py),
                               so it must be reachable without the API realm's auth
   /docs, /redoc, /openapi.json the API's schema; no data
@@ -110,11 +110,6 @@ def create_app() -> FastAPI:
         return {"ok": True}
 
     app.include_router(routes.router)
-
-    @app.post("/push")
-    async def push(request: Request):
-        """POST /api/docs under its old name, for Shortcuts."""
-        return await routes.push(request)
 
     @app.api_route("/upload/{token}", methods=["PUT", "POST"])
     async def upload(token: str, request: Request):

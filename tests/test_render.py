@@ -79,7 +79,6 @@ def test_passthrough_keeps_pages_and_adds_footer():
 
 def test_titles_and_ids():
     assert render.tablet_title("Spec", "rm-abc234") == "Spec · rm-abc234"
-    assert render.tablet_title("Spec", "rm-abc234.2", 2, 3) == "Spec (2/3) · rm-abc234.2"
 
 
 def test_markdown_to_html_renders_tables():
