@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Sequence
+
+log = logging.getLogger(__name__)
 
 # The schema as of v0.2.1, the baseline every database starts from. Do not edit it: change the
 # schema by appending to MIGRATIONS. {float} is REAL on SQLite (8 bytes) and DOUBLE PRECISION on
@@ -38,7 +41,12 @@ CREATE TABLE IF NOT EXISTS schema_version (
 
 # Schema changes after the baseline, applied in order on start, each once and in its own
 # transaction (see `migrate`). Append only: never edit or reorder a step that has shipped. A step
-# is one or more `;`-separated statements and may use {float}. Keep `--` out of string literals.
+# is one or more `;`-separated statements and may use {float}. Keep `--` and `;` out of string literals.
+#
+# Releases run next to each other during a rollout, and a rollback starts an older one on the newer
+# schema. So a step should only add things the older release can ignore: tables, and columns that are
+# nullable or have a default. One that cannot (a dropped or renamed column, a changed meaning) goes
+# into BREAKING, and from then on releases that do not know it refuse to start.
 MIGRATIONS: list[str] = [
     # 1: pull failures and interpretation state on the doc. docs.status gains "failed". A pull
     # failure stays until a later pull of the doc succeeds; interpretation (handwriting -> marks)
@@ -89,29 +97,116 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE uploads ADD COLUMN options TEXT                            -- JSON: the options given
     """,
+    # 6: the bridge as a bridge. The change feed, ink versions, transcripts, notes on documents and
+    # the text index. Interpretation, Trilium filing and the Outbox flow are gone: their columns in
+    # docs stay, unused, with what they held, and so do rows of external (never pushed) documents.
+    """
+    CREATE TABLE IF NOT EXISTS feed_state (
+      id       INTEGER PRIMARY KEY,                                        -- one row: 1
+      root     TEXT NOT NULL,                                              -- the root hash doc_state describes
+      last_seq INTEGER NOT NULL                                            -- of the newest event ever recorded
+    );
+    CREATE TABLE IF NOT EXISTS doc_state (
+      rm_uuid TEXT PRIMARY KEY,
+      state   TEXT NOT NULL                                                -- JSON, see changes.State
+    );
+    CREATE TABLE IF NOT EXISTS events (
+      seq     INTEGER PRIMARY KEY,                                         -- the cursor
+      at      {float} NOT NULL,
+      rm_uuid TEXT NOT NULL,
+      kind    TEXT NOT NULL,                                               -- see changes.KINDS
+      own     INTEGER NOT NULL,                                            -- 1: written through the bridge
+      data    TEXT NOT NULL                                                -- JSON
+    );
+    CREATE INDEX IF NOT EXISTS events_doc ON events(rm_uuid, seq);
+    CREATE TABLE IF NOT EXISTS own_writes (
+      hash    TEXT PRIMARY KEY,                                            -- doc index hash the bridge wrote
+      at      {float} NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS ink_versions (
+      rm_uuid TEXT NOT NULL,
+      version TEXT NOT NULL,                                               -- see ink.version_of
+      pages   TEXT NOT NULL,                                               -- JSON page ID -> .rm hash
+      at      {float} NOT NULL,                                            -- last reported
+      PRIMARY KEY (rm_uuid, version)
+    );
+    CREATE TABLE IF NOT EXISTS page_items (
+      hash    TEXT PRIMARY KEY,                                            -- .rm hash
+      items   TEXT NOT NULL,                                               -- JSON, see scene.item_ids
+      at      {float} NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS transcripts (
+      rm_uuid    TEXT NOT NULL,
+      page_id    TEXT NOT NULL,
+      kind       TEXT NOT NULL,                                            -- "text" by default; free-form
+      ink        TEXT NOT NULL,                                            -- .rm hash it was read from
+      text       TEXT NOT NULL,
+      data       TEXT,                                                     -- JSON, whatever the author adds
+      author     TEXT,
+      updated_at {float} NOT NULL,
+      PRIMARY KEY (rm_uuid, page_id, kind, ink)
+    );
+    CREATE TABLE IF NOT EXISTS doc_info (
+      rm_uuid    TEXT PRIMARY KEY,
+      context    TEXT,                                                     -- JSON, free-form, from agents
+      replaces   TEXT,                                                     -- rm_uuid of the earlier version
+      areas      TEXT,                                                     -- JSON: named answer areas
+      updated_at {float} NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS doc_info_replaces ON doc_info(replaces);
+    CREATE TABLE IF NOT EXISTS texts (
+      rm_uuid TEXT NOT NULL,
+      kind    TEXT NOT NULL,                                               -- print | typed | highlight
+      page    TEXT NOT NULL,                                               -- PDF page index, or page ID
+      text    TEXT NOT NULL,
+      PRIMARY KEY (rm_uuid, kind, page)
+    );
+    CREATE TABLE IF NOT EXISTS text_state (
+      rm_uuid    TEXT NOT NULL,
+      part       TEXT NOT NULL,                                            -- print | marks (typed, highlight)
+      source     TEXT NOT NULL,                                            -- what it was read from, see textindex
+      indexed_at {float} NOT NULL,
+      error      TEXT,
+      PRIMARY KEY (rm_uuid, part)
+    )
+    """,
+    # 7: which releases may still use the database after a rollback.
+    """
+    ALTER TABLE schema_version ADD COLUMN compatible INTEGER NOT NULL DEFAULT 0 -- newest BREAKING step applied
+    """,
 ]
+# The numbers (1-based) of the steps that releases without them cannot run with.
+BREAKING: set[int] = set()
 
 
-def migrate(execute: Callable[[str], Any], float_type: str, migrations: Sequence[str] | None = None) -> int:
+def migrate(execute: Callable[[str], Any], float_type: str, migrations: Sequence[str] | None = None,
+            breaking: set[int] | None = None) -> int:
     """Apply the migrations not yet recorded in schema_version; return the resulting version.
 
     `execute` runs one statement on a connection the caller holds a transaction (and, on Postgres,
-    the schema lock) on, so the steps and the version bump commit or roll back together.
+    the schema lock) on, so the steps and the version bump commit or roll back together. A database
+    a newer release migrated is left as it is, and refused only if one of its steps breaks this release.
     """
     migrations = MIGRATIONS if migrations is None else migrations
-    rows = execute("SELECT version FROM schema_version").fetchall()
+    breaking = BREAKING if breaking is None else breaking
+    rows = [dict(r) for r in execute("SELECT * FROM schema_version").fetchall()]
     if not rows:
         execute("INSERT INTO schema_version (version) VALUES (0)")
     current = rows[0]["version"] if rows else 0
+    compatible = rows[0].get("compatible", 0) if rows else 0  # the column came with migration 7
+    if compatible > len(migrations):
+        raise RuntimeError(f"database schema is at version {current} and needs a release that knows {compatible}; "
+                           f"this one knows {len(migrations)}")
     if current > len(migrations):
-        raise RuntimeError(
-            f"database schema is at version {current}, newer than this release knows ({len(migrations)})"
-        )
+        log.warning("the database was migrated by a newer release; using it as it is",
+                    extra={"schema_version": current, "known": len(migrations)})
     for version, step in enumerate(migrations[current:], start=current + 1):
         for stmt in statements(step.format(float=float_type)):
             execute(stmt)
         execute(f"UPDATE schema_version SET version = {version}")
-    return len(migrations)
+        if version in breaking:
+            execute(f"UPDATE schema_version SET compatible = {version}")
+    return max(current, len(migrations))
 
 
 def statements(script: str) -> list[str]:

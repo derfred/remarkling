@@ -1,4 +1,4 @@
-"""Join a paged PDF into tall pages: layout="tall" for PDFs (opt-in, see push_document).
+"""Join a paged PDF into tall pages: layout="tall" for PDFs (opt-in, see sources.Options).
 
 For documents that flow as one text and were only cut into pages by an export or a print (a
 browser's "Save as PDF", a Word or Docs export). Each page is cropped to its content, with running

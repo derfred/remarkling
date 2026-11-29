@@ -1,7 +1,7 @@
 """Logging for every process: one JSON object per line on stderr, shaped for Loki.
 
     {"ts": "2026-11-26T09:14:03.120Z", "level": "info", "logger": "inkbridge.poller",
-     "msg": "poll finished", "trigger": "wake", "pulled": 0, "blob_fetches": 7}
+     "msg": "poll finished", "trigger": "wake", "events": 0, "blob_fetches": 7}
 
 `msg` is a constant per event; whatever varies goes into its own flat snake_case field, passed as
 `extra={...}`. A traceback goes into `stack` (with `error` and `error_type`), so an event stays one

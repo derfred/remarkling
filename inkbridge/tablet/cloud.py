@@ -20,29 +20,14 @@ import time
 import uuid as uuid_lib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from typing import Any, Iterable, Protocol, Sequence
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Iterable, Protocol, Sequence
 
 import httpx
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from ..document.rmdoc import RmDoc
-
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class RemoteDoc:
-    uuid: str
-    name: str
-    parent: str  # folder UUID, "" for root
-    # The document index's blob hash: changes whenever the document changes (opened, moved, inked).
-    version: str = ""
-    last_modified: float = 0.0
-    # Page ID -> blob hash of its .rm file: the ink. Changes only when strokes do, unlike `version`.
-    pages: dict[str, str] = field(default_factory=dict)
-    location: str = ""  # folder path on the tablet, "/" for the top level, e.g. "/Inbox"
 
 
 class Cache(Protocol):
@@ -190,12 +175,6 @@ class Index:
         self.entries = [e for e in self.entries if e.id != entry.id] + [entry]
 
 
-def ink_pages(doc_uuid: str, index: Index) -> dict[str, str]:
-    """Page ID -> hash of the page's strokes file ("<uuid>/<page>.rm") in a document index."""
-    prefix = doc_uuid + "/"
-    return {e.id[len(prefix):-3]: e.hash for e in index.entries if e.id.startswith(prefix) and e.id.endswith(".rm")}
-
-
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -232,7 +211,7 @@ async def register_device(code: str, auth_host: str) -> str:
 
 
 # Index and metadata blobs: small, fetched on every listing, worth caching.
-# Payloads (.pdf, .rm, ...) are fetched once per document and the pipeline keeps its own copy.
+# Payloads (.pdf, .rm, ...) are fetched once per document and the reader keeps its own copy.
 _CACHED_SUFFIXES = (".docSchema", ".metadata", ".content")
 # Key prefix of cached blobs in the document store's cache table.
 CACHE_PREFIX = "cloud.blob:"
@@ -335,8 +314,10 @@ class CloudTransport:
         self._doc_cache: dict[str, tuple[Index, dict]] = {}
         # (root hash, live entries with metadata): an unchanged root needs no blob fetches at all.
         self._listing: tuple[str, list[tuple[Entry, dict]]] | None = None
-        # uuid -> (index hash, index, metadata) for every entry of the last listed root, to log what each sync changed.
-        self._seen: dict[str, tuple[str, Index, dict]] | None = None
+        # (root hash, uuid -> (entry, index, metadata)) of the last listed root, the trash included.
+        self._entries: tuple[str, dict[str, tuple[Entry, Index, dict]]] | None = None
+        # Told the hash of every document index this client is about to make current (see Store.own_write).
+        self.on_write: Callable[[str], None] | None = None
         self.blob_fetches = 0
 
     async def aclose(self) -> None:
@@ -517,13 +498,7 @@ class CloudTransport:
         # Every root entry is a document or folder; v4 roots may type them "0" instead of DOC_TYPE.
         listed = await asyncio.gather(*(one(e) for e in root.entries))
         results = [(e, m) for e, _, m in listed]
-        seen = {e.id: (e.hash, index, m) for e, index, m in listed}
-        if self._seen is not None:
-            try:
-                await self._log_changes(self._seen, seen)
-            except Exception:
-                log.warning("could not describe the sync", extra={"root": root_hash}, exc_info=True)
-        self._seen = seen
+        self._entries = (root_hash, {e.id: (e, index, m) for e, index, m in listed})
         # Keep only the current entries so neither the memo nor the store grows with every edit.
         # A concurrent lister on a newer root may lose blobs it just cached; it refetches them.
         current = {e.hash for e in root.entries}
@@ -538,60 +513,33 @@ class CloudTransport:
                                        "blob_fetches": self.blob_fetches - fetches})
         return docs
 
-    async def _log_changes(self, old: dict[str, tuple[str, Index, dict]], new: dict[str, tuple[str, Index, dict]]) -> None:
-        """Log a "doc synced" event per document a new root changed: what changed, and how many
-        strokes its pages gained or lost.
+    async def entries(self) -> tuple[str, dict[str, tuple[Entry, Index, dict]]]:
+        """The current root's hash and every document and folder in it (the trash included): entry,
+        file index and metadata by UUID. One request while nothing changed."""
+        root_hash, _, root = await self.get_root()
+        while True:
+            await self._all_docs(root_hash, root)
+            if self._entries is not None and self._entries[0] == root_hash:
+                return self._entries
+            # A concurrent listing moved on to another root; list this one again.
+            self._listing = None
 
-        Costs two blob fetches per changed page (its .rm before and after); nothing for unchanged docs.
-        """
-        old_meta = {u: m for u, (_, _, m) in old.items()}
-        new_meta = {u: m for u, (_, _, m) in new.items()}
-        for uid in sorted(old.keys() | new.keys()):
-            before, after = old.get(uid), new.get(uid)
-            if before and after and before[0] == after[0]:
-                continue
-            meta = (after or before)[2]
-            fields: dict[str, Any] = {
-                "change": "new" if before is None else "gone" if after is None else "changed",
-                "rm_uuid": uid,
-                "doc_name": meta.get("visibleName", ""),
-                "doc_type": meta.get("type", ""),
-                "location": _location(meta, new_meta if after else old_meta),
-            }
-            if before is not None and after is not None:
-                fields |= _meta_changes(before[2], after[2], _location(before[2], old_meta), fields["location"])
-                old_files = {e.id: e.hash for e in before[1].entries}
-                new_files = {e.id: e.hash for e in after[1].entries}
-                others = sorted(f.removeprefix(uid) for f in old_files.keys() | new_files.keys()
-                                if old_files.get(f) != new_files.get(f) and not f.endswith((".rm", ".metadata")))
-                if others:
-                    fields["files_changed"] = ",".join(others)
-                fields |= await self._stroke_changes(uid, ink_pages(uid, before[1]), ink_pages(uid, after[1]))
-            log.info("doc synced", extra=fields)
+    async def contents(self, files: Iterable[Entry]) -> dict[str, dict]:
+        """Parsed .content files by blob hash; cached blobs cost no request."""
+        unique = list({f.hash: f for f in files}.values())
+        self.cache.prefetch([f.hash for f in unique])
+        sem = asyncio.Semaphore(8)
 
-    async def _stroke_changes(self, uid: str, old_pages: dict[str, str], new_pages: dict[str, str]) -> dict[str, Any]:
-        """strokes_added/strokes_removed over the pages whose .rm changed, and per page in `pages`."""
-        pages, added_total, removed_total = [], 0, 0
-        for page in sorted(old_pages.keys() | new_pages.keys()):
-            if old_pages.get(page) == new_pages.get(page):
-                continue
-            prev = await self._stroke_ids(uid, page, old_pages.get(page))
-            cur = await self._stroke_ids(uid, page, new_pages.get(page))
-            added, removed = len(cur - prev), len(prev - cur)
-            added_total += added
-            removed_total += removed
-            pages.append(f"{page}:+{added}/-{removed}")
-        if not pages:
-            return {}
-        return {"strokes_added": added_total, "strokes_removed": removed_total,
-                "pages_changed": len(pages), "pages": " ".join(pages)}
+        async def one(f: Entry) -> tuple[str, dict]:
+            async with sem:
+                data = await self.get_blob(f.hash, f.id)
+            try:
+                parsed = json.loads(data)
+            except ValueError:
+                parsed = None
+            return f.hash, parsed if isinstance(parsed, dict) else {}
 
-    async def _stroke_ids(self, doc_uuid: str, page: str, h: str | None) -> set:
-        if h is None:
-            return set()
-        from ..document.scene import stroke_ids
-
-        return await asyncio.to_thread(stroke_ids, await self.get_blob(h, f"{doc_uuid}/{page}.rm"))
+        return dict(await asyncio.gather(*(one(f) for f in unique)))
 
     async def sync(self) -> dict:
         """Fill the blob cache for the current root: every index, .metadata and .content blob.
@@ -636,67 +584,55 @@ class CloudTransport:
         async with self._lock:
             for attempt in range(1, 6):
                 _, generation, root = await self.get_root()
+                before = {e.hash for e in root.entries}
                 await mutate(root)
+                if self.on_write is not None:
+                    for e in root.entries:
+                        if e.hash not in before:
+                            self.on_write(e.hash)
                 if await self._put_root(root, generation):
                     return
                 log.info("root changed during commit; retrying", extra={"attempt": attempt})
             raise CloudError("could not update root after 5 attempts")
 
-    async def _folder_uuid(self, name: str, docs: list[tuple[Entry, dict]]) -> str | None:
-        for e, m in docs:
-            if m.get("type") == "CollectionType" and m.get("visibleName") == name and m.get("parent", "") == "":
-                return e.id
-        return None
+    async def _folder_uuid(self, path: str, docs: list[tuple[Entry, dict]]) -> str | None:
+        """The UUID of the folder at `path` ("Inbox", "/Work/Notes"); "" for the top level."""
+        parent = ""
+        for name in _segments(path):
+            found = next((e.id for e, m in docs if m.get("type") == "CollectionType"
+                          and m.get("visibleName") == name and m.get("parent", "") == parent), None)
+            if found is None:
+                return None
+            parent = found
+        return parent
 
-    async def ensure_folder(self, name: str) -> str:
+    async def ensure_folder(self, path: str) -> str:
+        """The UUID of the folder at `path`, created with any missing folders above it."""
         root_hash, _, root = await self.get_root()
-        found = await self._folder_uuid(name, await self._all_docs(root_hash, root))
-        if found:
-            return found
+        docs = await self._all_docs(root_hash, root)
+        parent, walked = "", []
+        for name in _segments(path):
+            walked.append(name)
+            found = await self._folder_uuid("/".join(walked), docs)
+            if found is None:
+                found = await self._create_folder(name, parent)
+                root_hash, _, root = await self.get_root()
+                docs = await self._all_docs(root_hash, root)
+            parent = found
+        return parent
+
+    async def _create_folder(self, name: str, parent: str) -> str:
         folder_uuid = new_uuid()
 
         async def mutate(root: Index):
             files = {
-                f"{folder_uuid}.metadata": json.dumps(document_metadata(name, "", "CollectionType")).encode(),
+                f"{folder_uuid}.metadata": json.dumps(document_metadata(name, parent, "CollectionType")).encode(),
                 f"{folder_uuid}.content": b"{}",
             }
             root.put(await self._upload_doc_files(folder_uuid, files))
 
         await self._commit(mutate)
         return folder_uuid
-
-    async def list_folder(self, name: str) -> list[RemoteDoc]:
-        root_hash, _, root = await self.get_root()
-        docs = await self._all_docs(root_hash, root)
-        folder = await self._folder_uuid(name, docs)
-        if folder is None:
-            return []
-        return [await self._remote(e, m, f"/{name}") for e, m in docs
-                if m.get("parent") == folder and m.get("type") == "DocumentType"]
-
-    async def inspect(self, uuids: Iterable[str]) -> dict[str, RemoteDoc]:
-        """The current state of the given documents, wherever they are: version, ink, location.
-
-        Documents deleted or in the trash are missing from the result. Costs one request (the root)
-        while nothing changed, and only the changed indexes otherwise, as listing does.
-        """
-        wanted = set(uuids)
-        root_hash, _, root = await self.get_root()
-        docs = await self._all_docs(root_hash, root)
-        meta = {e.id: m for e, m in docs}
-        return {e.id: await self._remote(e, m, _location(m, meta)) for e, m in docs if e.id in wanted}
-
-    async def _remote(self, e: Entry, m: dict, location: str) -> RemoteDoc:
-        index, _ = await self._doc(e)  # in memory after a listing
-        return RemoteDoc(
-            uuid=e.id,
-            name=m.get("visibleName", ""),
-            parent=m.get("parent", ""),
-            version=e.hash,
-            last_modified=int(m.get("lastModified", "0") or 0) / 1000,
-            pages=ink_pages(e.id, index),
-            location=location,
-        )
 
     async def upload_document(self, files: dict[str, bytes], visible_name: str, folder: str,
                               metadata: dict | None = None) -> str:
@@ -718,48 +654,31 @@ class CloudTransport:
         await self._commit(mutate)
         return doc_uuid
 
-    async def upload_pdf(self, pdf: bytes, visible_name: str, folder: str) -> str:
-        return await self.upload_document(pdf_files(pdf), visible_name, folder)
-
-    async def download(self, doc: RemoteDoc) -> RmDoc:
-        _, _, root = await self.get_root()
-        entry = root.get(doc.uuid)
-        if entry is None:
-            raise FileNotFoundError(f"document {doc.uuid} not found")
-        index, _ = await self._doc(entry)
-        blobs = await asyncio.gather(*(self.get_blob(e.hash, e.id) for e in index.entries))
-        return RmDoc(uuid=doc.uuid, files={e.id: b for e, b in zip(index.entries, blobs)})
-
-    async def download_file(self, doc_uuid: str, name: str) -> bytes:
-        check_file_name(doc_uuid, name)
-        _, _, root = await self.get_root()
-        entry = root.get(doc_uuid)
-        if entry is None:
-            raise FileNotFoundError(f"document {doc_uuid} not found")
-        index, _ = await self._doc(entry)
-        file = index.get(name)
-        if file is None:
-            raise FileNotFoundError(f"document {doc_uuid} has no file {name}")
-        return await self.get_blob(file.hash, file.id)
-
-    async def move(self, doc: RemoteDoc, folder: str) -> None:
-        await self._set_parent(doc.uuid, await self.ensure_folder(folder))
-
     async def trash(self, doc_uuid: str) -> None:
         """Move a document to the tablet's trash, from where the user can restore it."""
-        await self._set_parent(doc_uuid, "trash")
+        async def change(index: Index, meta: dict):
+            return {"parent": "trash"}, {}
 
-    async def _set_parent(self, doc_uuid: str, parent: str) -> None:
+        await self.edit(doc_uuid, change)
+
+    async def edit(self, doc_uuid: str,
+                   change: Callable[[Index, dict], Awaitable[tuple[dict, dict[str, bytes]]]]) -> None:
+        """Rewrite some of a document's files: `change(index, metadata)` returns the metadata fields
+        to set and the files to add or replace, named "<uuid>.<ext>" or "<uuid>/<page>.rm". Every other
+        file keeps its blob. It is called again, on the new state, if another device wrote meanwhile."""
         async def mutate(root: Index):
             entry = root.get(doc_uuid)
             if entry is None:
-                raise CloudError(f"document {doc_uuid} not found")
+                raise FileNotFoundError(f"document {doc_uuid} not found")
             index, meta = await self._doc(entry)
-            meta = {**meta, "parent": parent, "lastModified": now_ms(), "metadatamodified": True}
-            meta_name = f"{doc_uuid}.metadata"
-            meta_bytes = json.dumps(meta).encode()
+            fields, files = await change(index, meta)
+            for name in files:
+                check_file_name(doc_uuid, name)
+            meta = {**meta, "lastModified": now_ms(), "metadatamodified": True, **fields}
+            files = {**files, f"{doc_uuid}.metadata": json.dumps(meta).encode()}
             index = Index(index.schema, list(index.entries))
-            index.put(Entry(await self.put_blob(meta_bytes, meta_name), FILE_TYPE, meta_name, 0, len(meta_bytes)))
+            for name, data in files.items():
+                index.put(Entry(await self.put_blob(data, name), FILE_TYPE, name, 0, len(data)))
             data = index.serialize(doc_uuid)
             h = await self.put_blob(data, f"{doc_uuid}.docSchema", index.hash(data))
             root.put(Entry(h, DOC_TYPE, doc_uuid, len(index.entries), sum(e.size for e in index.entries)))
@@ -767,28 +686,11 @@ class CloudTransport:
         await self._commit(mutate)
 
 
-def _meta_changes(old: dict, new: dict, old_location: str, new_location: str) -> dict[str, Any]:
-    """Log fields for a metadata change: renamed, moved, trashed, opened, or just touched."""
-    out: dict[str, Any] = {}
-    if old.get("visibleName") != new.get("visibleName"):
-        out["renamed_from"] = old.get("visibleName")
-    if old.get("parent") != new.get("parent"):
-        out["moved_from"] = old_location
-        out["moved_to"] = "trash" if new.get("parent") == "trash" else new_location
-    if bool(old.get("deleted")) != bool(new.get("deleted")):
-        out["deleted"] = bool(new.get("deleted"))
-    if old.get("lastOpened") != new.get("lastOpened"):
-        out["opened"] = True
-    if old.get("lastOpenedPage") != new.get("lastOpenedPage"):
-        out["page_from"] = old.get("lastOpenedPage")
-        out["page_to"] = new.get("lastOpenedPage")
-    keys = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-    if keys:
-        out["metadata_changed"] = ",".join(keys)
-    return out
+def _segments(path: str) -> list[str]:
+    return [p for p in path.split("/") if p]
 
 
-def _location(meta: dict, by_uuid: dict[str, dict]) -> str:
+def location(meta: dict, by_uuid: dict[str, dict]) -> str:
     """The folder path a document sits in, from its parents' visible names."""
     names, parent, seen = [], meta.get("parent", ""), set()
     while parent and parent not in seen and parent in by_uuid:

@@ -24,18 +24,6 @@ class Settings:
     # pages does not depend on it (renderer.PDF_PT_PER_UNIT).
     rm_page_width_units: float = field(default_factory=lambda: float(_env("RM_PAGE_WIDTH_UNITS", "1404")))
     inbox_folder: str = field(default_factory=lambda: _env("RM_INBOX", "Inbox"))
-    outbox_folder: str = field(default_factory=lambda: _env("RM_OUTBOX", "Outbox"))
-    archive_folder: str = field(default_factory=lambda: _env("RM_ARCHIVE", "Archive"))
-
-    # Claude
-    anthropic_api_key: str = field(default_factory=lambda: _env("ANTHROPIC_API_KEY"))
-    interpret_model: str = field(default_factory=lambda: _env("INTERPRET_MODEL", "claude-sonnet-5-5"))
-
-    # Trilium
-    trilium_url: str = field(default_factory=lambda: _env("TRILIUM_URL").rstrip("/"))
-    trilium_public_url: str = field(default_factory=lambda: _env("TRILIUM_PUBLIC_URL").rstrip("/"))
-    trilium_etapi_token: str = field(default_factory=lambda: _env("TRILIUM_ETAPI_TOKEN"))
-    trilium_parent_note: str = field(default_factory=lambda: _env("TRILIUM_PARENT_NOTE"))
 
     # Service
     # The base URL create_upload's links start with. Empty: the one the MCP request came in on
@@ -60,19 +48,15 @@ class Settings:
     # Document store: postgres://user:pass@host/db, sqlite:///relative.db or sqlite:////abs/path.db.
     # Empty means SQLite at DATA_DIR/inkbridge.sqlite3. See store.open_store().
     database_url: str = field(default_factory=lambda: _env("DATABASE_URL"))
-    retention_days: int = field(default_factory=lambda: int(_env("RETENTION_DAYS", "30")))
-
-    def doc_dir(self, doc_id: str) -> Path:
-        """Where a document's files are kept."""
-        return self.data_dir / "docs" / doc_id
+    # How long events and ink versions are kept: how far back a change cursor or a `since` can reach.
+    retention_days: int = field(default_factory=lambda: int(_env("RETENTION_DAYS", "90")))
+    # The poller indexes the text of the whole library ("off" stops it); larger PDFs are left out.
+    text_index: bool = field(default_factory=lambda: _env("TEXT_INDEX", "on").lower() not in ("off", "0", "false", "no"))
+    text_index_max_mb: float = field(default_factory=lambda: float(_env("TEXT_INDEX_MAX_MB", "80")))
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "inkbridge.sqlite3"
-
-    @property
-    def trilium_enabled(self) -> bool:
-        return bool(self.trilium_url and self.trilium_etapi_token and self.trilium_parent_note)
 
 
 @lru_cache

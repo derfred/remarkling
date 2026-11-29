@@ -10,22 +10,23 @@ inserted into a PDF on the tablet, and pages deleted there. A page is drawn in l
 Blank pages are the tablet's screen size (3:4, RM_PAGE_WIDTH_UNITS wide) and grow down and
 sideways to fit ink or text beyond the screen, since notebook pages scroll. PDF pages grow the same
 way when something lies outside them, so no ink is cut off. EPUBs render their
-ink and text on blank pages, because the tablet lays the book out itself. `overlay.py` builds the
-pull pipeline's annotated PDF and page image on top of this.
+ink and text on blank pages, because the tablet lays the book out itself. `reading.py` says what is
+new on a page and where, on top of this.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, replace
 
 import pymupdf
 
 from . import pagetext, templates
 from .pens import draw_stroke
 from .scene import RM_HEIGHT, RM_WIDTH, PageInk, parse_page
-from .rmdoc import RmDoc
+from .rmdoc import RmDoc, page_order
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ GROW_MARGIN = 60
 # Largest PNG we render, in pixels; taller pages render narrower.
 MAX_PIXELS = 24_000_000
 HIGHLIGHT_OPACITY = 0.35
+# How much of their colour faded strokes keep (see Renderer.png).
+FADE = 0.3
 
 
 class PageNotFound(LookupError):
@@ -124,34 +127,10 @@ class Renderer:
 
     # --- layout ------------------------------------------------------------------------------
 
-    def _page_order(self) -> list[tuple[str | None, int | None]]:
-        """(page ID, PDF page or None) per tablet page, in tablet order."""
-        content, n_pdf = self.doc.content, len(self._pdf_sizes)
-
-        def pdf_page(i: int | None) -> int | None:
-            return i if i is not None and 0 <= i < n_pdf else None
-
-        cpages = (content.get("cPages") or {}).get("pages")
-        if cpages:
-            live = [p for p in cpages if not p.get("deleted")]
-            if any("redir" in p for p in live):
-                # An original PDF page carries redir (its PDF page); a page added on the tablet does not.
-                return [(p["id"], pdf_page((p.get("redir") or {}).get("value"))) for p in live]
-            # No redirections at all: pages follow the PDF one to one.
-            return [(p["id"], pdf_page(i)) for i, p in enumerate(live)]
-        pages = content.get("pages")
-        if pages:
-            redirect = content.get("redirectionPageMap")  # older format: -1 marks an added page
-            if isinstance(redirect, list) and len(redirect) == len(pages):
-                return [(pid, pdf_page(r)) for pid, r in zip(pages, redirect)]
-            return [(pid, pdf_page(i)) for i, pid in enumerate(pages)]
-        # Never opened on the tablet: just the PDF.
-        return [(None, i) for i in range(n_pdf)]
-
     def _layout(self) -> list[_Page]:
         out = []
         screen_h = self.rm_width * RM_HEIGHT / RM_WIDTH
-        for number, (page_id, pdf_page) in enumerate(self._page_order(), start=1):
+        for number, (page_id, pdf_page) in enumerate(page_order(self.doc.content, len(self._pdf_sizes)), start=1):
             ink = PageInk(pdf_page or 0)
             data = self.doc.rm_file(page_id) if page_id else None
             if data:
@@ -184,20 +163,34 @@ class Renderer:
     def pages(self) -> list[PageInfo]:
         return [p.info for p in self._pages]
 
-    def highlights(self) -> list[dict]:
-        return [{"text": h.text, "color": h.color} for p in self._pages for h in p.ink.highlights if h.text.strip()]
+    def number(self, page: int | str) -> int:
+        """The 1-based number of a page given by number or ID."""
+        for p in self.pages:
+            if p.number == page or (p.id is not None and p.id == page):
+                return p.number
+        raise PageNotFound(f"{self.doc.uuid} has no page {page}")
 
-    def pen_colors(self) -> list[str]:
-        return sorted({s.color_name for p in self._pages for s in p.ink.strokes if not s.highlighter})
+    def ink(self, number: int) -> PageInk:
+        return self._pages[number - 1].ink
 
-    def text(self) -> list[str]:
-        """Each page's typed text ("" where there is none)."""
-        return [p.text.plain if p.text else "" for p in self._pages]
+    def mapping(self, number: int) -> Mapping:
+        """From .rm units to points of the rendered page."""
+        return self._mapping(self._pages[number - 1])
+
+    def pdf_offset(self, number: int) -> tuple[float, float]:
+        """Where the PDF page's top left corner is on the rendered page, in points."""
+        return self._pages[number - 1].grow
+
+    def _mapping(self, p: _Page) -> Mapping:
+        if p.info.pdf_page is not None:
+            side, above = p.grow
+            return Mapping(PDF_PT_PER_UNIT, side + self._pdf_sizes[p.info.pdf_page][0] / 2, above)
+        return Mapping(PT_PER_UNIT, p.blank_half_width * PT_PER_UNIT)
 
     # --- rendering ---------------------------------------------------------------------------
 
     def _draw_page(self, out: pymupdf.Document, src: pymupdf.Document | None, p: _Page,
-                   ink: bool) -> list[tuple[float, float]]:
+                   ink: bool, faded: Collection[str] = ()) -> list[tuple[float, float]]:
         if p.info.pdf_page is not None:
             w, h = self._pdf_sizes[p.info.pdf_page]
             side, above = p.grow
@@ -212,11 +205,10 @@ class Renderer:
                 src[p.info.pdf_page].set_rotation(0)
                 page.show_pdf_page(pymupdf.Rect(side, above, side + w, above + h), src, p.info.pdf_page,
                                    rotate=-rotation)
-            mapping = Mapping(PDF_PT_PER_UNIT, side + w / 2, above)
         else:
             page = out.new_page(width=p.info.width, height=p.info.height)
-            mapping = Mapping(PT_PER_UNIT, p.blank_half_width * PT_PER_UNIT)
             templates.draw(page, p.info.template, PT_PER_UNIT)
+        mapping = self._mapping(p)
         extents = []
         if p.text is not None:
             extents.append(pagetext.draw(page, p.text, mapping))
@@ -224,25 +216,28 @@ class Renderer:
             return extents
         shape = page.new_shape()
         for hl in p.ink.highlights:
+            rgb = _faded(hl.rgb) if hl.id in faded else hl.rgb
             for x, y, w, h in hl.rects:
                 r = pymupdf.Rect(mapping.pt(x, y), mapping.pt(x + w, y + h))
                 shape.draw_rect(r)
-                shape.finish(color=None, fill=hl.rgb, fill_opacity=HIGHLIGHT_OPACITY)
+                shape.finish(color=None, fill=rgb, fill_opacity=HIGHLIGHT_OPACITY)
                 extents.append((r.y0, r.y1))
         for st in p.ink.strokes:
+            st = replace(st, color=_faded(st.color)) if st.id in faded else st
             extents.append(draw_stroke(shape, st, mapping))
         shape.commit(overlay=True)
         return extents
 
-    def render(self, ink: bool = True, numbers: list[int] | None = None
+    def render(self, ink: bool = True, numbers: list[int] | None = None, faded: Collection[str] = ()
                ) -> tuple[pymupdf.Document, list[list[tuple[float, float]]]]:
-        """The rendered pages (all, or the 1-based `numbers`) and, per page, the vertical extents
+        """The rendered pages (all, or the 1-based `numbers`; strokes and highlights with a `faded` ID
+        drawn pale) and, per page, the vertical extents
         (points) of what was drawn on it. The caller closes the document."""
         pages = self._pages if numbers is None else [self._pages[n - 1] for n in numbers]
         out = pymupdf.open()
         src = pymupdf.open(stream=self._pdf_bytes, filetype="pdf") if self._pdf_bytes else None
         try:
-            extents = [self._draw_page(out, src, p, ink) for p in pages]
+            extents = [self._draw_page(out, src, p, ink, faded) for p in pages]
         except Exception:
             out.close()
             raise
@@ -259,14 +254,23 @@ class Renderer:
         with out:
             return out.tobytes(garbage=3, deflate=True)
 
-    def png(self, number: int, width: int | None = None) -> bytes:
-        """One page (1-based) as a PNG, `width` pixels wide (default: 2 px per point)."""
+    def png(self, number: int, width: int | None = None, *, top: float | None = None,
+            bottom: float | None = None, ink: bool = True, faded: Collection[str] = ()) -> bytes:
+        """One page (1-based), or the band of it from `top` to `bottom` (points), as a PNG `width`
+        pixels wide (default: 2 px per point). `faded` as for render."""
         if not 1 <= number <= len(self._pages):
             raise PageNotFound(f"{self.doc.uuid} has no page {number}")
         info = self._pages[number - 1].info
+        y0 = min(max(top or 0.0, 0.0), info.height - 1)
+        y1 = max(min(info.height if bottom is None else bottom, info.height), y0 + 1)
         scale = width / info.width if width else 2.0
         # Pixel sizes round up, so leave a little room under the cap.
-        scale = min(scale, math.sqrt(MAX_PIXELS / ((info.width + 1) * (info.height + 1))) * 0.99)
-        out, _ = self.render(numbers=[number])
+        scale = min(scale, math.sqrt(MAX_PIXELS / ((info.width + 1) * (y1 - y0 + 1))) * 0.99)
+        out, _ = self.render(ink, [number], faded)
         with out:
-            return out[0].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).tobytes("png")
+            return out[0].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False,
+                                     clip=pymupdf.Rect(0, y0, info.width, y1)).tobytes("png")
+
+
+def _faded(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    return tuple(1 - (1 - c) * FADE for c in rgb)
