@@ -118,9 +118,10 @@ These are assumptions the code makes that only the real tablet and cloud can con
 
 - **Tall-page scrolling.** Push a long doc; check that zoom-to-width scrolling works. Uploads set
   `zoomMode: fitToWidth` in `.content`.
-- **Stroke mapping.** `overlay.Mapping` maps `.rm` units to PDF points. `auto` picks best-fit for
-  regular pages and fit-to-width for tall ones; the width in units is `RM_PAGE_WIDTH_UNITS`
-  (1404 on reMarkable 2). Annotate a known spot on the Paper Pro and adjust if strokes land off.
+- **Stroke mapping.** Ink on a PDF page is at 227 .rm units per inch of the page, at any page size or
+  zoom mode (`renderer.PDF_PT_PER_UNIT`), with x = 0 at the page's centre. Measured on documents
+  annotated up to November 2026. If strokes land off after a tablet update, compare a highlight's
+  rectangle with where its text is in the PDF.
 - **Cloud protocol.** `cloud.py` follows the rmapi sync15 flow (`/sync/v4/root`, `/sync/v3/files`,
   generation-checked root swap). Hosts are `RM_AUTH_HOST` / `RM_SYNC_HOST`. If the account uses a
   different schema or host, fix it there.
