@@ -41,14 +41,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM mcr.microsoft.com/playwright/python:v${PLAYWRIGHT_VERSION}-noble
 
 WORKDIR /app
-ENV PYTHONUNBUFFERED=1 DATA_DIR=/data PROMPTS_DIR=/app/prompts \
+ENV PYTHONUNBUFFERED=1 DATA_DIR=/data \
     PATH=/app/.venv/bin:$PATH
 
 # The venv's python symlinks into /opt/uv-python and script shebangs point at /app/.venv,
 # so both must keep the same paths as in the builder.
 COPY --from=builder /opt/uv-python /opt/uv-python
 COPY --from=builder /app/.venv /app/.venv
-COPY prompts ./prompts
 
 # k8s/deployment.yaml runs as uid/gid 1001 with runAsNonRoot, which needs a numeric USER.
 RUN test "$(id -u pwuser):$(id -g pwuser)" = "1001:1001"

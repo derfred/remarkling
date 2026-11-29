@@ -8,6 +8,8 @@ from typing import Any, Sequence
 from .base import Store
 from .schema import SCHEMA, migrate, statements
 
+CONNECT_TIMEOUT_S = 5
+
 
 class PostgresStore(Store):
     """One connection per process (server, poller), reconnected if Postgres drops it."""
@@ -29,7 +31,8 @@ class PostgresStore(Store):
             migrate(self._conn.execute, "DOUBLE PRECISION")
 
     def _connect(self):
-        return self._psycopg.connect(self._url, autocommit=True, row_factory=self._row_factory)
+        return self._psycopg.connect(self._url, autocommit=True, row_factory=self._row_factory,
+                                     connect_timeout=CONNECT_TIMEOUT_S)
 
     def _run(self, op):
         with self._lock:
@@ -61,6 +64,13 @@ class PostgresStore(Store):
                 cur.executemany(sql, rows)
 
         self._run(op)
+
+    def _transaction(self, op):
+        def run(conn):
+            with conn.transaction():
+                return op(lambda sql, params=(): conn.execute(sql.replace("?", "%s"), params).rowcount)
+
+        return self._run(run)
 
     def close(self) -> None:
         self._conn.close()

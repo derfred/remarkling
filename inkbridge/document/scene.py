@@ -71,6 +71,7 @@ class Stroke:
     color_name: str
     highlighter: bool
     anchor: CrdtId | None = None  # text character the stroke's group hangs from
+    id: str = ""  # "<author>:<counter>", stable across syncs
 
     @property
     def points(self) -> list[tuple[float, float]]:
@@ -91,6 +92,7 @@ class Highlight:
     color: str
     rgb: tuple[float, float, float]
     rects: list[tuple[float, float, float, float]]  # .rm units: x, y, w, h
+    id: str = ""
 
 
 @dataclass
@@ -116,18 +118,22 @@ def _visible(group: si.Group) -> bool:
     return group.visible is None or group.visible.value is not False
 
 
-def _walk(item, dx: float = 0.0, anchor: CrdtId | None = None):
-    """Yield (leaf item, x offset, anchor) for visible items, honouring group anchors."""
+def _id(item_id: CrdtId | None) -> str:
+    return f"{item_id.part1}:{item_id.part2}" if item_id is not None else ""
+
+
+def _walk(item, dx: float = 0.0, anchor: CrdtId | None = None, item_id: CrdtId | None = None):
+    """Yield (leaf item, its ID, x offset, anchor) for visible items, honouring group anchors."""
     if isinstance(item, si.Group):
         if not _visible(item):
             return
         ox = dx + (item.anchor_origin_x.value if item.anchor_origin_x is not None else 0.0)
         if item.anchor_id is not None and item.anchor_id.value not in SPECIAL_ANCHORS:
             anchor = item.anchor_id.value
-        for child in item.children.values():
-            yield from _walk(child, ox, anchor)
+        for child_id, child in item.children.items():
+            yield from _walk(child, ox, anchor, child_id)
     else:
-        yield item, dx, anchor
+        yield item, _id(item_id), dx, anchor
 
 
 def parse_page(rm_bytes: bytes, pdf_page: int = 0) -> PageInk:
@@ -136,7 +142,7 @@ def parse_page(rm_bytes: bytes, pdf_page: int = 0) -> PageInk:
     text = tree.root_text
     if text is not None and any(isinstance(v, str) and v.strip() for v in text.items.values()):
         ink.text = text
-    for item, dx, anchor in _walk(tree.root):
+    for item, item_id, dx, anchor in _walk(tree.root):
         if isinstance(item, si.Line):
             if item.tool in ERASERS or not item.points:
                 continue
@@ -148,6 +154,7 @@ def parse_page(rm_bytes: bytes, pdf_page: int = 0) -> PageInk:
                 color_name=COLOR_NAMES.get(item.color, "black"),
                 highlighter=si.Pen.is_highlighter(item.tool),
                 anchor=anchor if ink.text is not None else None,
+                id=item_id,
             ))
         elif isinstance(item, si.GlyphRange):
             ink.highlights.append(Highlight(
@@ -156,24 +163,29 @@ def parse_page(rm_bytes: bytes, pdf_page: int = 0) -> PageInk:
                 rgb=_rgb(getattr(item, "color_rgba", None), item.color if item.color != si.PenColor.HIGHLIGHT
                          else si.PenColor.YELLOW),
                 rects=[(r.x + dx, r.y, r.w, r.h) for r in item.rectangles],
+                id=item_id,
             ))
     return ink
 
 
-def stroke_ids(rm_bytes: bytes) -> set[CrdtId]:
-    """The IDs of every pen stroke on a page, hidden layers included and eraser strokes excluded.
+def item_ids(rm_bytes: bytes) -> dict[str, list[str]]:
+    """The IDs of a page's pen strokes ("strokes", eraser strokes excluded) and text highlights
+    ("highlights"), hidden layers included.
 
-    Stroke IDs are stable across syncs, so comparing two versions of a page tells added strokes
-    from removed (erased, undone) ones.
+    IDs are stable across syncs, so comparing two versions of a page tells added items from removed
+    (erased, undone) ones.
     """
-    ids: set[CrdtId] = set()
+    strokes: list[str] = []
+    highlights: list[str] = []
 
     def walk(group: si.Group) -> None:
         for item_id, item in group.children.items():
             if isinstance(item, si.Group):
                 walk(item)
             elif isinstance(item, si.Line) and item.tool not in ERASERS:
-                ids.add(item_id)
+                strokes.append(_id(item_id))
+            elif isinstance(item, si.GlyphRange):
+                highlights.append(_id(item_id))
 
     walk(read_tree(io.BytesIO(rm_bytes)).root)
-    return ids
+    return {"strokes": strokes, "highlights": highlights}

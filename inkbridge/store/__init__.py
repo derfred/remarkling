@@ -1,7 +1,9 @@
-"""Document state: doc ID -> source, reMarkable UUID, status, Trilium note ID, feedback; plus a
-key-value cache the cloud client uses for immutable data (see `Store.cache_get_many`).
+"""What the bridge remembers: pushed documents (doc ID -> reMarkable UUID, source), the change feed
+and the library state it is computed against, ink versions, agents' transcripts and notes on
+documents, the text index, upload grants, and a key-value cache the cloud client uses for
+immutable data (see `Store.cache_get_many`).
 
-`Store` is the interface the pipeline uses. Two backends implement it with the same SQL:
+`Store` (base.py) has every query. Two backends run the same SQL:
 `SQLiteStore` (a file under DATA_DIR; the default, and what tests use) and `PostgresStore`
 (selected by a postgres:// DATABASE_URL). `open_store()` picks one from the settings.
 """

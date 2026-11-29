@@ -9,6 +9,30 @@ import zipfile
 from dataclasses import dataclass, field
 
 
+def page_order(content: dict, n_pdf: int) -> list[tuple[str | None, int | None]]:
+    """(page ID, PDF page or None) per tablet page, in tablet order, from a .content file. `n_pdf` is
+    how many pages the PDF has (0 for none)."""
+    def pdf_page(i: int | None) -> int | None:
+        return i if i is not None and 0 <= i < n_pdf else None
+
+    cpages = (content.get("cPages") or {}).get("pages")
+    if cpages:
+        live = [p for p in cpages if not p.get("deleted")]
+        if any("redir" in p for p in live):
+            # An original PDF page carries redir (its PDF page); a page added on the tablet does not.
+            return [(p["id"], pdf_page((p.get("redir") or {}).get("value"))) for p in live]
+        # No redirections at all: pages follow the PDF one to one.
+        return [(p["id"], pdf_page(i)) for i, p in enumerate(live)]
+    pages = content.get("pages")
+    if pages:
+        redirect = content.get("redirectionPageMap")  # older format: -1 marks an added page
+        if isinstance(redirect, list) and len(redirect) == len(pages):
+            return [(pid, pdf_page(r)) for pid, r in zip(pages, redirect)]
+        return [(pid, pdf_page(i)) for i, pid in enumerate(pages)]
+    # Never opened on the tablet: just the PDF.
+    return [(None, i) for i in range(n_pdf)]
+
+
 @dataclass
 class RmDoc:
     """The unpacked contents of a .rmdoc: a document's files keyed by name relative to its UUID."""
@@ -35,18 +59,6 @@ class RmDoc:
         if cpages:
             return [p["id"] for p in cpages if not p.get("deleted")]
         return list(content.get("pages", []))
-
-    def pdf_page_index(self) -> dict[str, int]:
-        """Page ID -> index of the PDF page it sits on."""
-        content = self.content
-        cpages = content.get("cPages", {}).get("pages")
-        if cpages:
-            out = {}
-            for i, p in enumerate(cpages):
-                redir = p.get("redir", {}).get("value")
-                out[p["id"]] = int(redir) if redir is not None else i
-            return out
-        return {pid: i for i, pid in enumerate(content.get("pages", []))}
 
     def rm_file(self, page_id: str) -> bytes | None:
         return self.files.get(f"{self.uuid}/{page_id}.rm")

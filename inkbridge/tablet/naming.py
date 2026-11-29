@@ -10,14 +10,8 @@ ID_PATTERN = re.compile(r"\brm-[a-z2-7]{6}(?:\.\d+)?\b")
 _TABLET_SUFFIX = re.compile(r"(?:\s*\(\d+/\d+\))?\s*·\s*" + ID_PATTERN.pattern + r"\s*$")
 
 
-def tablet_title(title: str, doc_id: str, part: int = 0, parts: int = 1) -> str:
-    suffix = f" ({part}/{parts})" if parts > 1 else ""
-    return f"{title}{suffix} · {doc_id}"
-
-
-def id_from_title(name: str) -> str | None:
-    m = ID_PATTERN.search(name)
-    return m.group(0) if m else None
+def tablet_title(title: str, doc_id: str) -> str:
+    return f"{title} · {doc_id}"
 
 
 def clean_title(title: str | None) -> str | None:

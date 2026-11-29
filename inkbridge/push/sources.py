@@ -2,7 +2,7 @@
 turns bytes into one.
 
 A push runs the same steps for every kind (see `Pusher.push`); a Source supplies the
-two that differ: what its content says its title is, and the tablet documents ("parts") it
+two that differ: what its content says its title is, and the tablet document (a Part) it
 becomes. `Options` say how, beyond what: each applies to some kinds only (`Source.takes`), and
 one given for a kind it does not apply to is refused. Everything a Source refuses is a `PushError`: `WrongKind` when the bytes are not the kind
 they were sent as (HTTP 415), a plain `PushError` when they are but cannot be used (HTTP 400).
@@ -20,10 +20,10 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, ClassVar
 from urllib.parse import urlparse
 
-from ..document.rmdoc import RmDoc
 from ..tablet.cloud import pdf_files
 from ..tablet.naming import clean_title, tablet_title
 from . import render
+from ..document.rmdoc import RmDoc
 
 if TYPE_CHECKING:
     from ..config import Settings
@@ -85,15 +85,12 @@ class Options:
 
 @dataclass
 class Part:
-    """One tablet document a push makes."""
+    """The tablet document a push makes."""
 
-    doc_id: str
     name: str  # its name on the tablet, ending in the doc ID
     files: dict[str, bytes]  # relative to the document's UUID: ".pdf", ".content", "/<page>.rm", ...
-    original_pdf: bytes  # what pulls render the ink over
     metadata: dict = field(default_factory=dict)  # carried into the new .metadata (rmdoc)
-    ink: dict[str, str] | None = None  # page ID -> .rm hash it arrives with: the new-ink baseline
-    keep: dict[str, bytes] = field(default_factory=dict)  # extra files for the doc's directory
+    areas: list[dict] = field(default_factory=list)  # named answer areas (rendered content): see render.place_areas
     layout: dict | None = None  # how its pages came out (PDFs and rendered content), for the push result
 
 
@@ -116,8 +113,8 @@ class Source:
     def title_hint(self) -> str | None:
         return None
 
-    async def prepare(self, base_id: str, title: str, *, options: Options,
-                      settings: Settings) -> list[Part]:
+    async def prepare(self, doc_id: str, title: str, *, options: Options,
+                      settings: Settings) -> Part:
         raise NotImplementedError
 
 
@@ -127,12 +124,13 @@ class _Rendered(Source):
 
     takes = frozenset({"ready_selector"})
 
-    async def _render(self, base_id: str, title: str, options: Options, **content) -> list[Part]:
-        pdf, cuts = await render.render_tall_pdf(base_id, title, ready_selector=options.ready_selector, **content)
+    async def _render(self, doc_id: str, title: str, options: Options, **content) -> Part:
+        pdf, cuts, areas = await render.render_tall_pdf(
+            doc_id, title, ready_selector=options.ready_selector, **content)
         layout = {"layout": "tall", "pages": len(cuts) + 1}
         if cuts:
             layout["cuts"] = [{"at_mm": round(c.at / render.PX_PER_MM), "by": c.by} for c in cuts]
-        return [Part(base_id, tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
+        return Part(tablet_title(title, doc_id), pdf_files(pdf), areas=areas, layout=layout)
 
 
 @dataclass
@@ -143,8 +141,8 @@ class HtmlSource(_Rendered):
     def title_hint(self) -> str | None:
         return _html_title(self.html)
 
-    async def prepare(self, base_id, title, *, options, settings):
-        return await self._render(base_id, title, options, html=self.html)
+    async def prepare(self, doc_id, title, *, options, settings):
+        return await self._render(doc_id, title, options, html=self.html)
 
 
 @dataclass
@@ -162,8 +160,8 @@ class MarkdownSource(_Rendered):
                 return "".join(c.content for c in inline.children or [] if c.type in ("text", "code_inline"))
         return None
 
-    async def prepare(self, base_id, title, *, options, settings):
-        return await self._render(base_id, title, options, html=render.markdown_to_html(self.markdown, title))
+    async def prepare(self, doc_id, title, *, options, settings):
+        return await self._render(doc_id, title, options, html=render.markdown_to_html(self.markdown, title))
 
 
 @dataclass
@@ -184,8 +182,8 @@ class UrlSource(_Rendered):
         tail = p.path.rstrip("/").rsplit("/", 1)[-1]
         return f"{p.netloc} {tail}".strip() if tail else p.netloc
 
-    async def prepare(self, base_id, title, *, options, settings):
-        return await self._render(base_id, title, options, url=self.url)
+    async def prepare(self, doc_id, title, *, options, settings):
+        return await self._render(doc_id, title, options, url=self.url)
 
 
 @dataclass
@@ -221,15 +219,15 @@ class PdfSource(Source):
         except Exception:
             return None
 
-    async def prepare(self, base_id, title, *, options, settings):
+    async def prepare(self, doc_id, title, *, options, settings):
         pdf, layout = self.pdf, {"layout": "pages"}
         if options.layout == "tall":
             from .joinpdf import join_pages
 
             joined = await asyncio.to_thread(join_pages, self.pdf)
             pdf, layout = joined.pdf, joined.report()
-        pdf = render.passthrough_pdf(pdf, base_id, title)
-        return [Part(base_id, tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
+        pdf = render.passthrough_pdf(pdf, doc_id, title)
+        return Part(tablet_title(title, doc_id), pdf_files(pdf), layout=layout)
 
 
 @dataclass
@@ -237,8 +235,8 @@ class RmdocSource(Source):
     """A tablet document as it is (an .rmdoc export): its PDF or notebook pages, and any ink.
 
     It becomes a new document with its own UUID. Its PDF, if it has one, is stamped with the new
-    doc ID. The ink it arrives with is the baseline: has_new_ink and changed_pages count only
-    strokes added after the push, though a pull renders all of it.
+    doc ID. The push's result gives the version of the ink it arrives with, to ask for what is new
+    since.
     """
 
     rmdoc: RmDoc
@@ -263,19 +261,14 @@ class RmdocSource(Source):
     def title_hint(self) -> str | None:
         return self.rmdoc.metadata.get("visibleName")
 
-    async def prepare(self, base_id, title, *, options, settings):
-        from ..document.overlay import overlay
-
+    async def prepare(self, doc_id, title, *, options, settings):
         doc = self.rmdoc
         files = {n[len(doc.uuid):]: b for n, b in doc.files.items()
                  if n.startswith((doc.uuid + ".", doc.uuid + "/")) and not n.endswith((".local", ".metadata"))}
         if doc.pdf:
             # Only the document info changes: pages, and so the strokes over them, stay put.
-            files[".pdf"] = original = render.stamp_id(doc.pdf, base_id, title)
-        else:  # a notebook: its "original" is the pages without ink, as a pull would render them
-            original = overlay(doc, rm_width=settings.rm_page_width_units).text_pdf
-        return [Part(base_id, tablet_title(title, base_id), files, original,
-                     metadata=doc.metadata, ink=doc.ink_pages(), keep={"pushed.rmdoc": doc.to_zip()})]
+            files[".pdf"] = render.stamp_id(doc.pdf, doc_id, title)
+        return Part(tablet_title(title, doc_id), files, metadata=doc.metadata)
 
 
 CLASSES: dict[str, type[Source]] = {
@@ -285,7 +278,7 @@ CLASSES: dict[str, type[Source]] = {
 
 def from_args(*, html: str | None = None, markdown: str | None = None, pdf: bytes | None = None,
               url: str | None = None, rmdoc: bytes | None = None) -> Source:
-    """The Source for push_document's keyword arguments: exactly one of them."""
+    """The Source for Pusher.push's keyword arguments: exactly one of them."""
     given = {k: v for k, v in {"html": html, "markdown": markdown, "pdf": pdf, "url": url, "rmdoc": rmdoc}.items() if v}
     if len(given) != 1:
         raise PushError("pass exactly one of html, markdown, pdf, url or rmdoc")

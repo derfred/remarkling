@@ -6,9 +6,8 @@ import json
 import secrets
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Iterable, Sequence
+from dataclasses import dataclass, fields
+from typing import Any, Callable, Iterable, Sequence
 
 BASE32 = "abcdefghijklmnopqrstuvwxyz234567"
 
@@ -18,51 +17,19 @@ _CHUNK = 500
 
 @dataclass
 class Doc:
+    """A pushed document. Long ones were once split into parts: rm-xxxxxx.1, .2, with one base_id."""
+
     doc_id: str
     base_id: str
     title: str
     source_kind: str
     source_ref: str | None = None
     rm_uuid: str | None = None
-    rm_hash: str | None = None
-    status: str = "pushed"
-    trilium_note_id: str | None = None
-    trilium_url: str | None = None
+    status: str = "pushed"  # pushing | pushed; anything but pushing means it was uploaded
     pushed_at: float | None = None
-    pulled_at: float | None = None
-    feedback: dict[str, Any] | None = None
-    dir: str | None = None
-    error: str | None = None
-    error_stage: str | None = None
-    error_version: str | None = None
-    attempts: int = 0
-    failed_at: float | None = None
-    interpret_status: str | None = None
-    interpret_error: str | None = None
-    interpret_attempts: int = 0
-    interpret_failed_at: float | None = None
-    ink_seen: dict[str, str] | None = None
-    ink_pulled: dict[str, str] | None = None
-    ink_changed_at: float | None = None
-    location: str | None = None
-    removed_at: float | None = None
-    extra: dict[str, Any] = field(default_factory=dict, compare=False)
-
-    @property
-    def path(self) -> Path | None:
-        return Path(self.dir) if self.dir else None
 
 
-_COLUMNS = [
-    "doc_id", "base_id", "title", "source_kind", "source_ref", "rm_uuid", "rm_hash", "status",
-    "trilium_note_id", "trilium_url", "pushed_at", "pulled_at", "feedback", "dir",
-    # migration 1
-    "error", "error_stage", "error_version", "attempts", "failed_at",
-    "interpret_status", "interpret_error", "interpret_attempts", "interpret_failed_at",
-    # migration 2
-    "ink_seen", "ink_pulled", "ink_changed_at", "location", "removed_at",
-]
-_JSON_COLUMNS = {"feedback", "ink_seen", "ink_pulled"}
+_COLUMNS = [f.name for f in fields(Doc)]
 
 
 class Store(ABC):
@@ -81,7 +48,16 @@ class Store(ABC):
         """Run one write statement per row, all in one transaction."""
 
     @abstractmethod
+    def _transaction(self, op: Callable[[Callable[..., int]], Any]) -> Any:
+        """Run `op(execute)` in one transaction, where execute(sql, params) returns the rows changed.
+        An exception rolls it back."""
+
+    @abstractmethod
     def close(self) -> None: ...
+
+    def ping(self) -> None:
+        """Raises if the database does not answer."""
+        self._fetch("SELECT 1")
 
     def mint_id(self) -> str:
         while True:
@@ -90,7 +66,7 @@ class Store(ABC):
                 return doc_id
 
     def upsert(self, doc: Doc) -> Doc:
-        values = [_to_column(c, getattr(doc, c)) for c in _COLUMNS]
+        values = [getattr(doc, c) for c in _COLUMNS]
         placeholders = ", ".join("?" for _ in _COLUMNS)
         updates = ", ".join(f"{c} = excluded.{c}" for c in _COLUMNS[1:])
         self._execute(
@@ -106,8 +82,10 @@ class Store(ABC):
     def parts(self, base_id: str) -> list[Doc]:
         return self._many("SELECT * FROM docs WHERE base_id = ? ORDER BY doc_id", (base_id,))
 
-    def by_rm_uuid(self, rm_uuid: str) -> Doc | None:
-        return self._one("SELECT * FROM docs WHERE rm_uuid = ?", (rm_uuid,))
+    def doc_ids(self) -> dict[str, str]:
+        """rm_uuid -> doc ID of everything pushed."""
+        return {r["rm_uuid"]: r["doc_id"] for r in
+                self._fetch("SELECT rm_uuid, doc_id FROM docs WHERE rm_uuid IS NOT NULL AND source_kind <> 'external' ORDER BY doc_id")}
 
     def update(self, doc_id: str, **fields: Any) -> None:
         """Set some columns of one doc, leaving the rest as they are (unlike `upsert`)."""
@@ -117,46 +95,10 @@ class Store(ABC):
         if fields:
             sets = ", ".join(f"{c} = ?" for c in fields)
             self._execute(f"UPDATE docs SET {sets} WHERE doc_id = ?",
-                          [_to_column(c, v) for c, v in fields.items()] + [doc_id])
-
-    def tracked(self) -> list[Doc]:
-        """Docs on the tablet as far as we know: uploaded or pulled, and not removed since."""
-        return self._many("SELECT * FROM docs WHERE rm_uuid IS NOT NULL AND removed_at IS NULL ORDER BY doc_id", ())
-
-    def recent(self, limit: int = 20) -> list[Doc]:
-        """Tracked docs, the most recently active first (new ink, a pull or the push)."""
-        return self._many(
-            "SELECT * FROM docs WHERE rm_uuid IS NOT NULL AND removed_at IS NULL "
-            "ORDER BY COALESCE(ink_changed_at, pulled_at, pushed_at, 0) DESC, doc_id LIMIT ?",
-            (limit,),
-        )
+                          [*fields.values(), doc_id])
 
     def delete(self, doc_id: str) -> None:
         self._execute("DELETE FROM docs WHERE doc_id = ?", (doc_id,))
-
-    def returned(self, since: float | None = None, limit: int = 20) -> list[Doc]:
-        """Docs pulled, or failed to pull, since `since`; the most recent event first."""
-        return self._many(
-            "SELECT * FROM docs WHERE (pulled_at IS NOT NULL AND pulled_at >= ?) "
-            "OR (failed_at IS NOT NULL AND failed_at >= ?) "
-            "ORDER BY COALESCE(failed_at, pulled_at) DESC LIMIT ?",
-            (since or 0, since or 0, limit),
-        )
-
-    def interpret_due(self) -> list[Doc]:
-        """Pulled docs whose interpretation has not run or failed, and whose files are still there.
-
-        The caller applies the retry backoff to the failed ones."""
-        return self._many(
-            "SELECT * FROM docs WHERE dir IS NOT NULL AND interpret_status IN ('pending', 'failed') "
-            "ORDER BY pulled_at",
-            (),
-        )
-
-    def older_than(self, cutoff: float) -> list[Doc]:
-        return self._many(
-            "SELECT * FROM docs WHERE dir IS NOT NULL AND COALESCE(pulled_at, pushed_at, 0) < ?", (cutoff,)
-        )
 
     # --- cache ------------------------------------------------------------------------------
     # For values that never change once written (content-addressed blobs), so there is no
@@ -228,8 +170,220 @@ class Store(ABC):
         """Delete grants that expired before `before`."""
         return self._execute("DELETE FROM uploads WHERE expires_at < ?", (before,))
 
-    def with_rm_uuid(self) -> list[Doc]:
-        return self._many("SELECT * FROM docs WHERE rm_uuid IS NOT NULL ORDER BY doc_id", ())
+    # --- change feed --------------------------------------------------------------------------
+    # One writer at a time: `feed_advance` is a compare-and-swap on the root the state describes.
+
+    def feed_root(self) -> str | None:
+        rows = self._fetch("SELECT root FROM feed_state WHERE id = 1")
+        return rows[0]["root"] if rows else None
+
+    def feed_seq(self) -> int:
+        """The newest event's seq: the cursor for "from now on"."""
+        rows = self._fetch("SELECT last_seq FROM feed_state WHERE id = 1")
+        return rows[0]["last_seq"] if rows else 0
+
+    def feed_states(self) -> dict[str, dict[str, Any]]:
+        return {r["rm_uuid"]: json.loads(r["state"]) for r in self._fetch("SELECT rm_uuid, state FROM doc_state")}
+
+    def feed_advance(self, old_root: str | None, new_root: str, states: dict[str, dict[str, Any]],
+                     gone: Iterable[str], events: Sequence[dict[str, Any]], at: float) -> bool:
+        """Move the feed from `old_root` to `new_root`: store the changed `states`, drop the `gone`
+        ones and append `events` ({rm_uuid, kind, own, data}). False, and nothing done, if another
+        writer moved it first."""
+        gone = list(gone)
+
+        def op(execute) -> bool:
+            if old_root is None:
+                if not execute("INSERT INTO feed_state (id, root, last_seq) VALUES (1, ?, 0) "
+                               "ON CONFLICT (id) DO NOTHING", (new_root,)):
+                    return False
+                seq = 0
+            else:
+                if not execute("UPDATE feed_state SET root = ?, last_seq = last_seq + ? WHERE id = 1 AND root = ?",
+                               (new_root, len(events), old_root)):
+                    return False
+                seq = None
+            for uuid, state in states.items():
+                execute("INSERT INTO doc_state (rm_uuid, state) VALUES (?, ?) "
+                        "ON CONFLICT (rm_uuid) DO UPDATE SET state = excluded.state", (uuid, json.dumps(state)))
+            for uuid in gone:
+                execute("DELETE FROM doc_state WHERE rm_uuid = ?", (uuid,))
+            for i, e in enumerate(events):
+                assert seq is None, "no events on the first state"
+                execute("INSERT INTO events (seq, at, rm_uuid, kind, own, data) "
+                        "SELECT last_seq - ?, ?, ?, ?, ?, ? FROM feed_state WHERE id = 1",
+                        (len(events) - 1 - i, at, e["rm_uuid"], e["kind"], int(e["own"]), json.dumps(e["data"])))
+            return True
+
+        return self._transaction(op)
+
+    def events_after(self, seq: int, limit: int = 5000) -> list[dict[str, Any]]:
+        return self._events("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", (seq, limit))
+
+    def events_before(self, rm_uuid: str, kind: str, seq: int, limit: int = 500) -> list[dict[str, Any]]:
+        """A document's events of one kind up to `seq`, newest first."""
+        return self._events("SELECT * FROM events WHERE rm_uuid = ? AND kind = ? AND seq <= ? "
+                            "ORDER BY seq DESC LIMIT ?", (rm_uuid, kind, seq, limit))
+
+    def events_floor(self) -> int:
+        """The oldest event kept, less one: cursors below it miss events. 0 if none were dropped."""
+        rows = self._fetch("SELECT MIN(seq) AS seq FROM events")
+        seq = rows[0]["seq"]
+        return (seq - 1) if seq is not None else self.feed_seq()
+
+    def _events(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+        return [{**r, "own": bool(r["own"]), "data": json.loads(r["data"])} for r in self._fetch(sql, params)]
+
+    def own_write(self, h: str) -> None:
+        """Note a document index the bridge is about to write, so the feed can tell it from the user's."""
+        self._execute("INSERT INTO own_writes (hash, at) VALUES (?, ?) ON CONFLICT (hash) DO NOTHING", (h, now()))
+
+    def own_writes(self, hashes: Iterable[str]) -> set[str]:
+        hashes, found = list(hashes), set()
+        for i in range(0, len(hashes), _CHUNK):
+            chunk = hashes[i:i + _CHUNK]
+            found |= {r["hash"] for r in self._fetch(
+                f"SELECT hash FROM own_writes WHERE hash IN ({', '.join('?' for _ in chunk)})", chunk)}
+        return found
+
+    def prune(self, before: float) -> int:
+        """Drop events, ink versions and stroke lists older than `before`; return how many rows.
+        Stroke lists a kept ink version names stay."""
+        count = self._execute("DELETE FROM events WHERE at < ?", (before,))
+        count += self._execute("DELETE FROM own_writes WHERE at < ?", (before,))
+        count += self._execute("DELETE FROM ink_versions WHERE at < ?", (before,))
+        live: set[str] = set()
+        for r in self._fetch("SELECT pages FROM ink_versions"):
+            live |= set(json.loads(r["pages"]).values())
+        old = [r["hash"] for r in self._fetch("SELECT hash FROM page_items WHERE at < ?", (before,))
+               if r["hash"] not in live]
+        for i in range(0, len(old), _CHUNK):
+            chunk = old[i:i + _CHUNK]
+            count += self._execute(f"DELETE FROM page_items WHERE hash IN ({', '.join('?' for _ in chunk)})", chunk)
+        return count
+
+    # --- ink ----------------------------------------------------------------------------------
+
+    def ink_version_put(self, rm_uuid: str, version: str, pages: dict[str, str]) -> None:
+        self._execute("INSERT INTO ink_versions (rm_uuid, version, pages, at) VALUES (?, ?, ?, ?) "
+                      "ON CONFLICT (rm_uuid, version) DO UPDATE SET at = excluded.at",
+                      (rm_uuid, version, json.dumps(pages), now()))
+
+    def ink_version_get(self, rm_uuid: str, version: str) -> dict[str, str] | None:
+        rows = self._fetch("SELECT pages FROM ink_versions WHERE rm_uuid = ? AND version = ?", (rm_uuid, version))
+        return json.loads(rows[0]["pages"]) if rows else None
+
+    def page_items_put(self, h: str, items: dict[str, list[str]]) -> None:
+        self._execute("INSERT INTO page_items (hash, items, at) VALUES (?, ?, ?) ON CONFLICT (hash) DO NOTHING",
+                      (h, json.dumps(items), now()))
+
+    def page_items_get(self, h: str) -> dict[str, list[str]] | None:
+        rows = self._fetch("SELECT items FROM page_items WHERE hash = ?", (h,))
+        return json.loads(rows[0]["items"]) if rows else None
+
+    # --- transcripts --------------------------------------------------------------------------
+
+    def transcript_put(self, rm_uuid: str, page_id: str, kind: str, ink: str, text: str,
+                       data: Any = None, author: str | None = None) -> None:
+        self._execute(
+            "INSERT INTO transcripts (rm_uuid, page_id, kind, ink, text, data, author, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (rm_uuid, page_id, kind, ink) DO UPDATE SET "
+            "text = excluded.text, data = excluded.data, author = excluded.author, updated_at = excluded.updated_at",
+            (rm_uuid, page_id, kind, ink, clean_text(text), json.dumps(data) if data is not None else None,
+             author, now()))
+
+    def transcripts(self, rm_uuid: str, page_id: str | None = None, kind: str | None = None) -> list[dict[str, Any]]:
+        """A document's transcripts, every ink version, newest first."""
+        where, params = ["rm_uuid = ?"], [rm_uuid]
+        for column, value in (("page_id", page_id), ("kind", kind)):
+            if value is not None:
+                where.append(f"{column} = ?")
+                params.append(value)
+        rows = self._fetch(f"SELECT * FROM transcripts WHERE {' AND '.join(where)} ORDER BY updated_at DESC", params)
+        return [{**r, "data": json.loads(r["data"]) if r["data"] else None} for r in rows]
+
+    def transcript_delete(self, rm_uuid: str, page_id: str, kind: str) -> int:
+        return self._execute("DELETE FROM transcripts WHERE rm_uuid = ? AND page_id = ? AND kind = ?",
+                             (rm_uuid, page_id, kind))
+
+    # --- notes on documents -------------------------------------------------------------------
+
+    def info_get(self, rm_uuid: str) -> dict[str, Any]:
+        rows = self._fetch("SELECT * FROM doc_info WHERE rm_uuid = ?", (rm_uuid,))
+        return _info(rows[0]) if rows else {"context": None, "replaces": None, "areas": None}
+
+    def infos(self) -> dict[str, dict[str, Any]]:
+        return {r["rm_uuid"]: _info(r) for r in self._fetch("SELECT * FROM doc_info")}
+
+    def info_set(self, rm_uuid: str, **values: Any) -> None:
+        """Set some of context, replaces and areas."""
+        info = {**self.info_get(rm_uuid), **values}
+        self._execute(
+            "INSERT INTO doc_info (rm_uuid, context, replaces, areas, updated_at) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (rm_uuid) DO UPDATE SET context = excluded.context, replaces = excluded.replaces, "
+            "areas = excluded.areas, updated_at = excluded.updated_at",
+            (rm_uuid, json.dumps(info["context"]) if info["context"] is not None else None, info["replaces"],
+             json.dumps(info["areas"]) if info["areas"] is not None else None, now()))
+
+    # --- text index ---------------------------------------------------------------------------
+
+    def text_sources(self) -> dict[tuple[str, str], str]:
+        """(rm_uuid, part) -> the source its indexed text came from."""
+        return {(r["rm_uuid"], r["part"]): r["source"] for r in
+                self._fetch("SELECT rm_uuid, part, source FROM text_state")}
+
+    def text_put(self, rm_uuid: str, part: str, source: str, texts: Iterable[tuple[str, str, str]],
+                 pages: Sequence[str] | None = None, error: str | None = None) -> None:
+        """Replace a part ("print" or "marks") of a document's indexed text, or only that of `pages`,
+        with (kind, page, text) rows; empty ones are left out."""
+        rows = [(rm_uuid, k, p, t) for k, p, t in ((k, p, clean_text(t)) for k, p, t in texts) if t.strip()]
+        kinds = ("print",) if part == "print" else ("typed", "highlight")
+
+        def op(execute):
+            for kind in kinds:
+                if pages is None:
+                    execute("DELETE FROM texts WHERE rm_uuid = ? AND kind = ?", (rm_uuid, kind))
+                for page in pages or ():
+                    execute("DELETE FROM texts WHERE rm_uuid = ? AND kind = ? AND page = ?", (rm_uuid, kind, page))
+            for row in rows:
+                execute("INSERT INTO texts (rm_uuid, kind, page, text) VALUES (?, ?, ?, ?)", row)
+            execute("INSERT INTO text_state (rm_uuid, part, source, indexed_at, error) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT (rm_uuid, part) DO UPDATE SET source = excluded.source, "
+                    "indexed_at = excluded.indexed_at, error = excluded.error", (rm_uuid, part, source, now(), error))
+
+        self._transaction(op)
+
+    def text_rows(self, rm_uuid: str, kind: str) -> dict[str, str]:
+        return {r["page"]: r["text"] for r in
+                self._fetch("SELECT page, text FROM texts WHERE rm_uuid = ? AND kind = ?", (rm_uuid, kind))}
+
+    def text_delete(self, rm_uuid: str) -> None:
+        def op(execute):
+            execute("DELETE FROM texts WHERE rm_uuid = ?", (rm_uuid,))
+            execute("DELETE FROM text_state WHERE rm_uuid = ?", (rm_uuid,))
+
+        self._transaction(op)
+
+    def text_search(self, terms: Sequence[str], kinds: Sequence[str], limit: int = 2000) -> list[dict[str, Any]]:
+        """Pages whose text has every term (case-insensitive): {rm_uuid, kind, page, text}. Kinds are
+        print, typed, highlight and transcript; with no terms, every page of those kinds."""
+        out: list[dict[str, Any]] = []
+        match = "".join(" AND LOWER(text) LIKE ? ESCAPE '!'" for _ in terms)
+        params = [f"%{_like(t.lower())}%" for t in terms]
+        indexed = [k for k in kinds if k != "transcript"]
+        if indexed:
+            marks = ", ".join("?" for _ in indexed)
+            out += self._fetch(f"SELECT rm_uuid, kind, page, text FROM texts WHERE kind IN ({marks}){match} "
+                               "ORDER BY rm_uuid, kind, page LIMIT ?", [*indexed, *params, limit])
+        if "transcript" in kinds:
+            rows = self._fetch(f"SELECT rm_uuid, page_id, text, ink, kind, updated_at FROM transcripts WHERE 1 = 1{match} "
+                               "ORDER BY updated_at DESC LIMIT ?", [*params, limit])
+            out += [{"rm_uuid": r["rm_uuid"], "kind": "transcript", "page": r["page_id"], "text": r["text"],
+                     "ink": r["ink"]} for r in rows]
+        return out
+
+    def uploaded(self) -> list[Doc]:
+        return self._many("SELECT * FROM docs WHERE rm_uuid IS NOT NULL AND source_kind <> 'external' ORDER BY doc_id", ())
 
     def _one(self, sql: str, params: Sequence[Any]) -> Doc | None:
         rows = self._fetch(sql, params)
@@ -239,16 +393,22 @@ class Store(ABC):
         return [_row_to_doc(r) for r in self._fetch(sql, params)]
 
 
-def _to_column(name: str, value: Any) -> Any:
-    return json.dumps(value) if name in _JSON_COLUMNS and value is not None else value
-
-
 def _row_to_doc(row: dict[str, Any]) -> Doc:
-    data = dict(row)
-    for c in _JSON_COLUMNS:
-        if data.get(c):
-            data[c] = json.loads(data[c])
-    return Doc(**data)
+    return Doc(**{c: row[c] for c in _COLUMNS})
+
+
+def _info(row: dict[str, Any]) -> dict[str, Any]:
+    return {"context": json.loads(row["context"]) if row["context"] else None, "replaces": row["replaces"],
+            "areas": json.loads(row["areas"]) if row["areas"] else None}
+
+
+def _like(term: str) -> str:
+    return term.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def clean_text(text: str) -> str:
+    """Text Postgres can hold: no NULs, and no lone surrogates (PDF text layers have both)."""
+    return text.replace("\x00", "").encode("utf-8", "replace").decode()
 
 
 def now() -> float:

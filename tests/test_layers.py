@@ -9,16 +9,16 @@ import pytest
 ROOT = Path(__file__).parents[1] / "inkbridge"
 
 # The modules outside a package that any may use.
-BASE = {"config", "logs"}
+BASE = {"config", "errors", "logs"}
 MAY_IMPORT = {
-    "config": set(), "logs": set(),
+    "config": set(), "errors": set(), "logs": set(),
     "document": set(),  # files and pixels only
     "store": BASE,
     "tablet": BASE | {"document", "store"},
     "push": BASE | {"document", "store", "tablet"},
-    "pull": BASE | {"document"},
-    "bridge": BASE | {"document", "store", "tablet", "push", "pull"},
-    "server": BASE | {"bridge", "document", "push", "store", "tablet"},
+    "reading": BASE | {"document", "store", "tablet"},
+    "bridge": BASE | {"store", "tablet", "push", "reading"},
+    "server": BASE | {"bridge", "document", "push", "reading", "store", "tablet"},
     "poller": BASE | {"bridge"},
     "cli": BASE | {"bridge", "poller", "push", "server", "tablet"},
 }
@@ -50,4 +50,4 @@ def test_imports_go_down(path):
 
 
 def test_the_check_sees_imports():
-    assert imports(ROOT / "bridge.py") == {"config", "document", "store", "tablet", "push", "pull"}
+    assert imports(ROOT / "bridge.py") == {"config", "errors", "store", "tablet", "push", "reading"}

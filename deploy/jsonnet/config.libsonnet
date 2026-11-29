@@ -26,8 +26,7 @@
   publicUrl: null,
 
   // Every key of this Secret becomes an env var of both containers (see
-  // inkbridge/config.py). Credentials: RM_DEVICE_TOKEN, ANTHROPIC_API_KEY,
-  // TRILIUM_ETAPI_TOKEN. Created by the platform.
+  // inkbridge/config.py). Credentials: RM_DEVICE_TOKEN. Created by the platform.
   secretName: 'remarkling-secrets',
 
   // Postgres: DATABASE_URL from this Secret and key (the CloudNativePG
@@ -35,23 +34,32 @@
   database: { secretName: 'postgres-app', key: 'uri' },
 
   // Plain, non-secret settings, as env vars of both containers, e.g.
-  // { TRILIUM_URL: 'http://trilium.trilium.svc.cluster.local' }. They win over
+  // { RETENTION_DAYS: '180' }. They win over
   // keys of the same name in `secretName`. Poller knobs: RM_NOTIFICATIONS_URL
-  // (cloud websocket; 'off' for timer polling), POLL_FALLBACK_S, POLL_INTERVAL_S.
+  // (cloud websocket; 'off' for timer polling), POLL_FALLBACK_S, POLL_INTERVAL_S,
+  // TEXT_INDEX ('off'), TEXT_INDEX_MAX_MB.
   env: {},
 
-  // DATA_DIR: rendered documents (original/annotated PDFs, the page strips
-  // get_annotations returns as images), the lock the two containers poll
-  // under, and the SQLite file when `database` is null.
+  // DATA_DIR: the SQLite file when `database` is null, which needs
+  // persistent: true; nothing with Postgres.
   storage: {
-    persistent: false,  // persistent: true makes it a PersistentVolumeClaim `claimName` instead
-    size: '1Gi',  // emptyDir sizeLimit, or the claim's request
+    persistent: false,  // persistent: true makes a PersistentVolumeClaim `claimName`
+    size: '1Gi',  // the claim's request
     claimName: 'remarkling-data',
     storageClass: null,  // null: the cluster's default class
   },
 
+  // With Postgres, a new pod must be ready for minReadySeconds without a break
+  // before it replaces the old one; a rollout that gets nowhere in
+  // progressDeadlineSeconds is marked as failed, and the old pod stays.
+  // (SQLite: one pod at a time, so the old one is stopped first.)
+  rollout: {
+    minReadySeconds: 60,
+    progressDeadlineSeconds: 300,
+  },
+
   resources: {
-    // Chromium renders and 2x page PNGs.
+    // Chromium renders, page PNGs and recently read files.
     server: {
       requests: { cpu: '100m', memory: '384Mi' },
       limits: { cpu: '2', memory: '1536Mi' },
