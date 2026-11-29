@@ -15,7 +15,7 @@ import time
 
 from . import logs
 from .config import Settings, get_settings
-from .core.pipeline import InkBridge, get_bridge
+from .bridge import InkBridge, get_bridge
 
 log = logging.getLogger("inkbridge.poller")
 

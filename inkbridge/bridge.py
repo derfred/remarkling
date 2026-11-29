@@ -1,4 +1,4 @@
-"""push_document(), pull_document() and poll(): the paths every trigger (chat, phone, schedule) calls.
+"""InkBridge. pusher.push(), pull_document() and poll(): the paths every trigger (chat, phone, schedule) calls.
 
 A pushed document is tracked wherever it is on the tablet. pull_document() fetches its current ink
 on request; check_ink() notices new ink without downloading anything. poll() serves the flow with
@@ -15,31 +15,24 @@ import json
 import logging
 import shutil
 from contextlib import asynccontextmanager
+from functools import cached_property
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from ..config import Settings, get_settings
-from . import render, sources
-from .interpret import Interpreter, slice_strips
-from .overlay import overlay
+from .config import Settings, get_settings
+from .document.overlay import overlay
+from .document.rmdoc import RmDoc
+from .pull.interpret import Interpreter, slice_strips
+from .pull.trilium import Trilium
+from .push.pusher import Pusher
+from .push.render import read_id, write
+from .push.uploads import Uploads
 from .store import Doc, Store, now, open_store
-from .cloud import CloudTransport, RemoteDoc
-from .rmdoc import RmDoc
-from .sources import Options, Source
-from .trilium import Trilium
+from .tablet.cloud import CloudTransport, RemoteDoc
+from .tablet.naming import id_from_title
 
 log = logging.getLogger(__name__)
-
-
-@dataclass
-class PushResult:
-    """What every push returns (MCP, /push, /upload, the CLI): asdict() of it is the JSON."""
-
-    doc_id: str  # the ID for every later call; a split doc's parts share it
-    title: str
-    tablet_paths: list[str]
-    layout: dict | None = None  # how the pages came out (PDFs, rendered content): see sources.Part
 
 
 @dataclass
@@ -192,6 +185,14 @@ class InkBridge:
             self._trilium = Trilium(s.trilium_url, s.trilium_etapi_token, s.trilium_parent_note, s.trilium_public_url)
         return self._trilium
 
+    @cached_property
+    def pusher(self) -> Pusher:
+        return Pusher(self.transport, self.store, self.settings)
+
+    @cached_property
+    def uploads(self) -> Uploads:
+        return Uploads(self.store, self.settings.upload_ttl_s)
+
     async def aclose(self) -> None:
         await self.drain()
         if self._transport is not None:
@@ -211,82 +212,6 @@ class InkBridge:
 
     def _pull_lock(self):
         return _file_lock(self.settings.data_dir / "poll.lock")
-
-    def doc_dir(self, doc_id: str) -> Path:
-        return self.settings.data_dir / "docs" / doc_id
-
-    # --- push -------------------------------------------------------------------------------
-
-    async def push_document(
-        self,
-        title: str | None = None,
-        *,
-        html: str | None = None,
-        markdown: str | None = None,
-        pdf: bytes | None = None,
-        url: str | None = None,
-        rmdoc: bytes | None = None,
-        source: Source | None = None,
-        options: Options | None = None,
-        default_title: str | None = None,
-        source_kind: str | None = None,
-        source_ref: str | None = None,
-    ) -> PushResult:
-        """Put content in the Inbox: a `source`, or exactly one of html, markdown, pdf, url, rmdoc.
-
-        Every kind runs the same steps: resolve the title (given, else from the content, else
-        `default_title`, else "Untitled"), mint a doc ID, let the source prepare its parts, record
-        them as "pushing", upload each, and mark it "pushed". If an upload fails, the parts already
-        on the tablet are trashed and the records dropped, so a retry starts clean. Refused input
-        raises `PushError` (`WrongKind` for bytes of another kind), as do `options` that do not apply
-        to the source's kind.
-        """
-        source = source or sources.from_args(html=html, markdown=markdown, pdf=pdf, url=url, rmdoc=rmdoc)
-        options = options or Options()
-        options.check(source)
-        title = sources.resolve_title(title, source, default_title)
-        base_id = self.store.mint_id()
-        parts = await source.prepare(base_id, title, options=options, settings=self.settings)
-
-        # Recorded before the upload: a crash part-way leaves a visible record that holds the ID,
-        # and a doc that reached the tablet is still found by the ID in its name.
-        docs = []
-        for part in parts:
-            d = self.doc_dir(part.doc_id)
-            render.write(d / "original.pdf", part.original_pdf)
-            for name, data in part.keep.items():
-                render.write(d / name, data)
-            docs.append(self.store.upsert(Doc(
-                doc_id=part.doc_id, base_id=base_id, title=title, source_kind=source_kind or source.kind,
-                source_ref=source_ref or source.ref, status="pushing", dir=str(d),
-                ink_seen=part.ink, ink_pulled=part.ink,
-            )))
-        uploaded: list[str] = []
-        try:
-            for part, doc in zip(parts, docs):
-                rm_uuid = await self.transport.upload_document(
-                    part.files, part.name, self.settings.inbox_folder, metadata=part.metadata)
-                uploaded.append(rm_uuid)
-                self._set(doc, rm_uuid=rm_uuid, status="pushed", pushed_at=now())
-        except Exception:
-            log.exception("push failed; undoing it", extra={"doc_id": base_id, "uploaded": len(uploaded)})
-            await self._undo_push(docs, uploaded)
-            raise
-        log.info("pushed", extra={"doc_id": base_id, "kind": source.kind, "parts": len(parts)})
-        return PushResult(base_id, title, [f"/{self.settings.inbox_folder}/{p.name}" for p in parts],
-                          parts[0].layout if len(parts) == 1 else None)
-
-    async def _undo_push(self, docs: list[Doc], uploaded: list[str]) -> None:
-        """Take a failed push back: trash what reached the tablet, drop the records and files."""
-        for rm_uuid in uploaded:
-            try:
-                await self.transport.trash(rm_uuid)
-            except Exception:
-                log.exception("could not trash a part of a failed push", extra={"rm_uuid": rm_uuid})
-        for doc in docs:
-            self.store.delete(doc.doc_id)
-            if doc.path:
-                shutil.rmtree(doc.path, ignore_errors=True)
 
     # --- pull -------------------------------------------------------------------------------
     # A pull downloads a document from the Outbox, renders its ink over the original, saves the
@@ -322,7 +247,7 @@ class InkBridge:
             return result
 
     async def _pull_one(self, remote: RemoteDoc) -> PulledDoc | FailedDoc | None:
-        known = self.store.by_rm_uuid(remote.uuid) or self._get(render.id_from_title(remote.name))
+        known = self.store.by_rm_uuid(remote.uuid) or self._get(id_from_title(remote.name))
         if known and known.status == "pulled" and known.rm_hash == remote.version:
             # Pulled already but the move to Archive did not land; finish it.
             try:
@@ -360,16 +285,16 @@ class InkBridge:
             strips = slice_strips(ov, original)
             doc = self._identify(remote, rmdoc, known)
             stage = "save"
-            d = self.doc_dir(doc.doc_id)
+            d = self.settings.doc_dir(doc.doc_id)
             # The raw document, strokes included: what interpretation (and any later model) reads.
-            render.write(d / "ink.rmdoc", rmdoc.to_zip())
-            render.write(d / "original.pdf", original)
-            render.write(d / "annotated.pdf", ov.annotated_pdf)
-            render.write(d / "annotated.png", ov.png)
+            write(d / "ink.rmdoc", rmdoc.to_zip())
+            write(d / "original.pdf", original)
+            write(d / "annotated.pdf", ov.annotated_pdf)
+            write(d / "annotated.png", ov.png)
             for old in d.glob("strip-*.png"):
                 old.unlink()
             for s in strips:
-                render.write(d / f"strip-{s.index:02d}.png", s.png)
+                write(d / f"strip-{s.index:02d}.png", s.png)
         except Exception as e:
             raise PullError(stage, e) from e
 
@@ -426,7 +351,7 @@ class InkBridge:
         the doc it was exported from in its PDF."""
         if known and known.rm_uuid == remote.uuid and known.source_kind != "external":
             return known
-        doc_id = (render.read_id(rmdoc.pdf) if rmdoc.pdf else None) or render.id_from_title(remote.name)
+        doc_id = (read_id(rmdoc.pdf) if rmdoc.pdf else None) or id_from_title(remote.name)
         doc = self._get(doc_id) or known
         if doc is None:
             doc_id = doc_id or f"ext-{remote.uuid[:8]}"
@@ -662,7 +587,7 @@ class InkBridge:
     async def list_inbox(self) -> list[dict[str, Any]]:
         docs = await self.transport.list_folder(self.settings.inbox_folder)
         return [
-            {"name": d.name, "doc_id": render.id_from_title(d.name), "uuid": d.uuid, "last_modified": d.last_modified}
+            {"name": d.name, "doc_id": id_from_title(d.name), "uuid": d.uuid, "last_modified": d.last_modified}
             for d in sorted(docs, key=lambda d: -d.last_modified)
         ]
 

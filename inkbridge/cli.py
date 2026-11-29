@@ -16,14 +16,14 @@ from .config import get_settings
 
 
 async def _push(args) -> None:
-    from .core import sources
-    from .core.pipeline import get_bridge
+    from .push import sources
+    from .bridge import get_bridge
 
     bridge = get_bridge()
     try:
         if args.source.startswith(("http://", "https://")):
             options = sources.Options(ready_selector=args.ready_selector, layout=args.layout)
-            result = await bridge.push_document(args.title, url=args.source, options=options)
+            result = await bridge.pusher.push(args.title, url=args.source, options=options)
         else:
             path = Path(args.source)
             data = path.read_bytes()
@@ -33,7 +33,7 @@ async def _push(args) -> None:
                 source = sources.from_bytes(data, "html")  # other text files are taken as HTML
             options = sources.Options(
                 ready_selector=args.ready_selector if "ready_selector" in source.takes else None, layout=args.layout)
-            result = await bridge.push_document(
+            result = await bridge.pusher.push(
                 args.title, source=source, options=options, default_title=path.stem, source_ref=str(path),
             )
         print(json.dumps(asdict(result), indent=2))
@@ -42,7 +42,7 @@ async def _push(args) -> None:
 
 
 async def _poll(args) -> None:
-    from .core.pipeline import get_bridge
+    from .bridge import get_bridge
 
     bridge = get_bridge()
     try:
@@ -52,7 +52,7 @@ async def _poll(args) -> None:
 
 
 async def _pull(args) -> None:
-    from .core.pipeline import get_bridge
+    from .bridge import get_bridge
 
     bridge = get_bridge()
     try:
@@ -62,7 +62,7 @@ async def _pull(args) -> None:
 
 
 async def _status(args) -> None:
-    from .core.pipeline import get_bridge
+    from .bridge import get_bridge
 
     bridge = get_bridge()
     try:
@@ -75,7 +75,7 @@ async def _status(args) -> None:
 
 
 async def _inbox(args) -> None:
-    from .core.pipeline import get_bridge
+    from .bridge import get_bridge
 
     bridge = get_bridge()
     try:
@@ -85,7 +85,7 @@ async def _inbox(args) -> None:
 
 
 async def _register(args) -> None:
-    from .core.cloud import register_device
+    from .tablet.cloud import register_device
 
     token = await register_device(args.code, get_settings().rm_auth_host)
     print("Store this as RM_DEVICE_TOKEN:")
@@ -135,7 +135,7 @@ def main(argv: list[str] | None = None) -> None:
         import uvicorn
 
         # log_config=None: keep our JSON handler instead of uvicorn's own format.
-        uvicorn.run("inkbridge.api:app", host=args.host, port=args.port, proxy_headers=True, log_config=None)
+        uvicorn.run("inkbridge.server.app:app", host=args.host, port=args.port, proxy_headers=True, log_config=None)
     elif args.cmd == "poller":
         from .poller import main as poller_main
 

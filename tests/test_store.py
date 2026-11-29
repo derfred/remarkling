@@ -6,7 +6,8 @@ import os
 import pytest
 
 from inkbridge.config import Settings
-from inkbridge.core.store import MIGRATIONS, Doc, PostgresStore, SQLiteStore, migrate, open_store, sqlite_path
+from inkbridge.store import Doc, PostgresStore, SQLiteStore, open_store, schema, sqlite_path
+from inkbridge.store.schema import MIGRATIONS, migrate
 
 PG_URL = os.environ.get("TEST_DATABASE_URL", "")
 
@@ -103,14 +104,12 @@ def test_migrations_apply_once_in_order():
 
 
 def test_failed_sqlite_migration_rolls_back(tmp_path, monkeypatch):
-    from inkbridge.core import store as store_mod
-
     path = tmp_path / "x.sqlite3"
     SQLiteStore(path).close()
-    monkeypatch.setattr(store_mod, "MIGRATIONS", MIGRATIONS + ["CREATE TABLE extra (a TEXT); SELECT nope FROM missing"])
+    monkeypatch.setattr(schema, "MIGRATIONS", MIGRATIONS + ["CREATE TABLE extra (a TEXT); SELECT nope FROM missing"])
     with pytest.raises(Exception, match="missing"):
         SQLiteStore(path)
-    monkeypatch.setattr(store_mod, "MIGRATIONS", MIGRATIONS)
+    monkeypatch.setattr(schema, "MIGRATIONS", MIGRATIONS)
     s = SQLiteStore(path)
     assert s._fetch("SELECT version FROM schema_version") == [{"version": len(MIGRATIONS)}]
     assert not s._fetch("SELECT name FROM sqlite_master WHERE name = 'extra'")

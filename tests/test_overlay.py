@@ -4,7 +4,7 @@ import pymupdf
 from PIL import Image
 from rmscene import scene_items as si
 
-from inkbridge.core.overlay import PNG_SCALE, overlay, parse_page
+from inkbridge.document.overlay import PNG_SCALE, overlay, parse_page
 from rmfixtures import line, rm_page, rmdoc, sample_pdf
 
 
@@ -58,7 +58,7 @@ def test_overlay_follows_pages_inserted_on_the_tablet():
     import json
     from uuid import uuid4
 
-    from inkbridge.core.interpret import slice_strips
+    from inkbridge.pull.interpret import slice_strips
 
     pdf = pymupdf.open()
     for i in range(2):

@@ -2,7 +2,7 @@ import json
 
 import httpx
 
-from inkbridge.core.trilium import Trilium, note_html
+from inkbridge.pull.trilium import Trilium, note_html
 
 FEEDBACK = {
     "summary": "Define terms.",

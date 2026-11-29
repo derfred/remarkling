@@ -15,8 +15,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from .store import Store
-from .cloud import CACHE_PREFIX, Index
+from ..store import Store
+from ..tablet.cloud import CACHE_PREFIX, Index
 
 KINDS = ("root", "index", "metadata", "content", "other")
 

@@ -34,10 +34,7 @@ call). A doc deleted or trashed on the tablet stops being tracked; `remove_docum
 
 ```
 inkbridge/
-  core/
-    sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), push options, type detection
-    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, stamp /InkBridgeId
-    cloud.py       # reMarkable cloud client (sync15 blob API, notifications websocket)
+  document/        # the tablet's document format and how to draw it; no I/O
     rmdoc.py       # a document's files (.rmdoc contents): metadata, content, PDF, page .rm
     scene.py       # .rm (v6) page -> strokes with per-point pen data, highlights, typed text (rmscene)
     renderer.py    # any document (notebooks too) -> PDF or per-page PNG, tablet page order
@@ -45,22 +42,39 @@ inkbridge/
     pagetext.py    # typed text layout; where text-anchored ink goes
     templates.py   # lined, grid and dotted page templates, redrawn from their names
     overlay.py     # pull pipeline: annotated.pdf + 2x PNG, highlights, ink bands (on renderer.py)
+  store/           # doc state + cache
+    base.py        # Store: every query, for both backends
+    sqlite.py, postgres.py  # the backends, chosen by DATABASE_URL
+    schema.py      # the tables and migrations
+  tablet/          # the tablet, through its cloud
+    cloud.py       # reMarkable cloud client (sync15 blob API, notifications websocket)
+    naming.py      # titles and the doc ID in them
+  push/            # the push pipeline: content in, a document on the tablet out
+    pusher.py      # Pusher: record, upload, undo
+    sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), push options, type detection
+    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, stamp /InkBridgeId
+    joinpdf.py     # a PDF's pages joined into tall ones, on request
+    uploads.py     # one-time upload URLs, grants in the store (create_upload -> PUT /upload/<token>)
+  pull/            # what happens to pulled ink
     interpret.py   # 1,400 px strips, 15% overlap, inked strips only -> Claude -> merged feedback
     trilium.py     # ETAPI note per doc; re-pull updates in place
-    store.py       # doc state + cache: SQLiteStore or PostgresStore, chosen by DATABASE_URL
-    explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
-    pipeline.py    # push_document(), pull_document(), check_ink(); poll() = poll_outbox() + check_ink() + interpret_pending()
-  mcp_server.py    # push_document, create_upload, pull_document, document_status, list_documents,
+  bridge.py        # InkBridge: pull_document(), check_ink(); poll() = poll_outbox() + check_ink() + interpret_pending()
+  server/          # the ways in over HTTP
+    app.py         # FastAPI /push /poll /healthz, /api/cache, /api/docs, /ui + MCP at /mcp (no auth of its own)
+    mcp_server.py  # push_document, create_upload, pull_document, document_status, list_documents,
                    # remove_document, get_annotations, poll_now, list_returned, list_inbox
-  uploads.py       # one-time upload URLs, grants in the store (create_upload -> PUT /upload/<token>)
-  api.py           # FastAPI /push /poll /healthz, /api/cache, /api/docs, /ui + MCP at /mcp (no auth of its own)
+    explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
   web/             # built cache explorer UI (from web/ at the repo root; not in git)
   poller.py        # poll() on cloud websocket notifications (timer fallback)
   cli.py           # inkbridge push|pull|status|poll|inbox|register|serve|poller
+  config.py, logs.py
 web/               # cache explorer UI: Svelte 5 + Tailwind CSS 4, built by Vite into inkbridge/web
 prompts/interpret.md
 deploy/jsonnet/    # Kubernetes objects as a jsonnet library; VERSION = the release version
 ```
+
+Imports go one way: `document` and `store` know nothing of each other, `tablet` builds on both, `push`
+on `tablet`, `bridge.py` on those, and the entry points on that. `tests/test_layers.py` checks it.
 
 ## Local setup
 
@@ -100,7 +114,7 @@ flat snake_case fields. A traceback goes into a `stack` field, with `error` and 
 
 ```json
 {"ts": "…", "level": "info", "logger": "inkbridge.poller", "msg": "notification received", "event": "SyncComplete", "source_device": "remarkable"}
-{"ts": "…", "level": "info", "logger": "inkbridge.core.cloud", "msg": "doc synced", "change": "changed", "rm_uuid": "6ae0…", "doc_name": "Spec", "location": "/Inbox", "strokes_added": 1, "strokes_removed": 1, "pages_changed": 2, "pages": "p1:+0/-1 p2:+1/-0"}
+{"ts": "…", "level": "info", "logger": "inkbridge.tablet.cloud", "msg": "doc synced", "change": "changed", "rm_uuid": "6ae0…", "doc_name": "Spec", "location": "/Inbox", "strokes_added": 1, "strokes_removed": 1, "pages_changed": 2, "pages": "p1:+0/-1 p2:+1/-0"}
 {"ts": "…", "level": "info", "logger": "inkbridge.poller", "msg": "poll finished", "trigger": "wake", "pulled": 0, "new_ink": 1, "failed": 0, "blob_fetches": 7, "duration_s": 0.8}
 ```
 
@@ -199,7 +213,7 @@ holds the rendered and annotated files and the cross-container poll lock; a SQLi
 it too, so both containers see the same one, and then the volume has to be persistent. Switching
 does not migrate existing rows.
 
-Schema changes are migrations: `SCHEMA` in `store.py` is the v0.2.1 baseline, and `MIGRATIONS` is an
+Schema changes are migrations: `SCHEMA` in `store/schema.py` is the v0.2.1 baseline, and `MIGRATIONS` is an
 append-only list of SQL steps applied in order on start, each once and in its own transaction, with
 the count applied kept in `schema_version`. Both backends run the same steps; Postgres under an
 advisory lock, SQLite under `BEGIN IMMEDIATE`, so a server and poller starting together don't race.
@@ -293,7 +307,7 @@ the cloud on request, so they work for files marked "not cached". Downloaded fil
 
 ### Rendering
 
-`inkbridge/core/renderer.py` renders a document the way the tablet shows it. Each tablet page
+`inkbridge/document/renderer.py` renders a document the way the tablet shows it. Each tablet page
 becomes one output page, in tablet order, so pages added or deleted on the tablet come out right.
 A page is drawn in layers:
 
@@ -366,9 +380,9 @@ its ink.
 ### Pushing
 
 Every way in (`push_document`, `create_upload`, `POST /push`, `inkbridge push`) runs the same steps
-in `InkBridge.push_document`, synchronously, within the request:
+in `Pusher.push`, synchronously, within the request:
 
-1. **Source** (`core/sources.py`): the content as one of `markdown`, `html`, `url`, `pdf` or `rmdoc`,
+1. **Source** (`push/sources.py`): the content as one of `markdown`, `html`, `url`, `pdf` or `rmdoc`,
    declared or detected from the bytes (`%PDF-`; a zip with `.metadata` and `.content`), then the
    content type and file name.
 2. **Options**: `ready_selector` (markdown, HTML, URLs) and `layout` (PDFs). Each applies to some
@@ -418,7 +432,7 @@ their base ID.
 A PDF that only exists as a PDF can still go as one tall page: `push_document(..., layout="tall")`,
 `create_upload(..., layout="tall")` (kept with the upload grant), `POST /push` with a
 `layout=tall` form field, or `inkbridge push file.pdf --layout tall`. It is opt-in and never
-applied unasked (`core/joinpdf.py`):
+applied unasked (`push/joinpdf.py`):
 
 - Each page is cropped to what it paints, ignoring full-page backgrounds, and the crops are stacked
   on one page as vectors, so text stays text. Blank pages are dropped. Over 14,000 pt (PDF's limit

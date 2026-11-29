@@ -3,11 +3,21 @@ import zipfile
 
 import pytest
 
-from inkbridge.core import sources
-from inkbridge.core.sources import (
-    HtmlSource, MarkdownSource, PdfSource, PushError, RmdocSource, UrlSource, WrongKind, clean_title,
-    detect, from_args, from_bytes, resolve_title,
+from inkbridge.push import sources
+from inkbridge.push.sources import (
+    HtmlSource,
+    MarkdownSource,
+    PdfSource,
+    PushError,
+    RmdocSource,
+    UrlSource,
+    WrongKind,
+    detect,
+    from_args,
+    from_bytes,
+    resolve_title,
 )
+from inkbridge.tablet.naming import clean_title
 from rmfixtures import line, notebook, rm_page, sample_pdf
 
 
@@ -93,7 +103,7 @@ def test_title_resolution_drops_old_tablet_ids():
 
 async def test_rmdoc_parts_keep_strokes_and_stamp_the_pdf(tmp_path):
     from inkbridge.config import Settings
-    from inkbridge.core import render
+    from inkbridge.push import render
     from rmfixtures import rmdoc
 
     source = rmdoc(sample_pdf(), [rm_page([line([(0, 300), (10, 310)])])], name="Old")

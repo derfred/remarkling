@@ -1,17 +1,17 @@
 import pytest
 
-from inkbridge.core import pipeline
-from inkbridge.core.store import SQLiteStore
+from inkbridge import bridge as bridge_module
+from inkbridge.store import SQLiteStore
 from inkbridge.config import Settings
-from inkbridge.mcp_server import mcp
+from inkbridge.server.mcp_server import mcp
 from fakes import FakeInterpreter, MemoryTransport
 from rmfixtures import line, rm_page, sample_pdf
 
 
 @pytest.fixture
 def bridge(tmp_path, monkeypatch):
-    b = pipeline.InkBridge(Settings(data_dir=tmp_path), SQLiteStore(":memory:"), MemoryTransport(), FakeInterpreter())
-    monkeypatch.setattr(pipeline, "_bridge", b)
+    b = bridge_module.InkBridge(Settings(data_dir=tmp_path), SQLiteStore(":memory:"), MemoryTransport(), FakeInterpreter())
+    monkeypatch.setattr(bridge_module, "_bridge", b)
     return b
 
 
@@ -60,7 +60,8 @@ async def test_poll_now_reports_failures(bridge):
 async def test_create_upload(bridge, monkeypatch, tmp_path):
     import json
 
-    from inkbridge import config, mcp_server, uploads
+    from inkbridge import config
+    from inkbridge.server import mcp_server
 
     monkeypatch.setattr(mcp_server, "get_settings",
                         lambda: config.Settings(data_dir=tmp_path, public_url="https://ink.test"))
@@ -70,10 +71,10 @@ async def test_create_upload(bridge, monkeypatch, tmp_path):
     assert result["command"].endswith(f"-T <file> '{result['upload_url']}'")
     assert 0 < result["expires_in_s"] <= 900
     token = result["upload_url"].rsplit("/", 1)[1]
-    assert uploads.get_uploads().claim(token).title == "Spec"
+    assert bridge_module.get_bridge().uploads.claim(token).title == "Spec"
 
     tall = json.loads(_blocks(await mcp.call_tool("create_upload", {"title": "T", "layout": "tall"}))[0].text)
-    assert uploads.get_uploads().claim(tall["upload_url"].rsplit("/", 1)[1]).options.layout == "tall"
+    assert bridge_module.get_bridge().uploads.claim(tall["upload_url"].rsplit("/", 1)[1]).options.layout == "tall"
     md_tall = json.loads(_blocks(await mcp.call_tool(
         "create_upload", {"title": "T", "kind": "markdown", "layout": "tall"}))[0].text)
     assert "layout does not apply to markdown" in md_tall["error"]
@@ -99,14 +100,14 @@ def test_create_upload_url_comes_from_the_request(tmp_path, monkeypatch, headers
 
     from starlette.testclient import TestClient
 
-    from inkbridge import config, uploads
+    from inkbridge import config
 
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.delenv("PUBLIC_URL", raising=False)
-    monkeypatch.setattr(pipeline, "_bridge", pipeline.InkBridge(
+    monkeypatch.setattr(bridge_module, "_bridge", bridge_module.InkBridge(
         config.Settings(data_dir=tmp_path), SQLiteStore(":memory:"), MemoryTransport()))
     config.get_settings.cache_clear()
-    from inkbridge.api import create_app
+    from inkbridge.server.app import create_app
 
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "create_upload", "arguments": {"title": "Spec"}}}
@@ -125,7 +126,7 @@ def test_create_upload_url_comes_from_the_request(tmp_path, monkeypatch, headers
 async def test_pull_document_tool_returns_strips(bridge):
     import json
 
-    pushed = await bridge.push_document("Spec", pdf=sample_pdf())
+    pushed = await bridge.pusher.push("Spec", pdf=sample_pdf())
     bridge.transport.annotate(bridge.store.get(pushed.doc_id).rm_uuid, rm_page([line([(0, 300), (10, 310)])]),
                               move_to=None)
     status = json.loads(_blocks(await mcp.call_tool("document_status", {"doc_id": pushed.doc_id}))[0].text)

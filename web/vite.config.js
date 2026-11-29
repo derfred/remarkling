@@ -2,7 +2,7 @@ import { defineConfig } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
 
-// Builds into the Python package, which serves it at /ui/ (inkbridge/api.py).
+// Builds into the Python package, which serves it at /ui/ (inkbridge/server/app.py).
 // `npm run dev` serves on :5173 and proxies the API to a local `inkbridge serve` on :8000.
 export default defineConfig({
   base: "/ui/",

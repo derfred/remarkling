@@ -1,7 +1,7 @@
 """What can be pushed: one Source per kind (markdown, html, url, pdf, rmdoc), and the intake that
 turns bytes into one.
 
-A push runs the same steps for every kind (see `InkBridge.push_document`); a Source supplies the
+A push runs the same steps for every kind (see `Pusher.push`); a Source supplies the
 two that differ: what its content says its title is, and the tablet documents ("parts") it
 becomes. `Options` say how, beyond what: each applies to some kinds only (`Source.takes`), and
 one given for a kind it does not apply to is refused. Everything a Source refuses is a `PushError`: `WrongKind` when the bytes are not the kind
@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import re
 import zipfile
 from dataclasses import asdict, dataclass, field, fields
 from html.parser import HTMLParser
@@ -21,8 +20,10 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, ClassVar
 from urllib.parse import urlparse
 
+from ..document.rmdoc import RmDoc
+from ..tablet.cloud import pdf_files
+from ..tablet.naming import clean_title, tablet_title
 from . import render
-from .rmdoc import RmDoc
 
 if TYPE_CHECKING:
     from ..config import Settings
@@ -30,9 +31,6 @@ if TYPE_CHECKING:
 KINDS = ("pdf", "html", "markdown", "rmdoc")  # what a file can be; a url is pushed by reference
 MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt"}
 HTML_SUFFIXES = {".html", ".htm"}
-# What tablet_title() appends: " (2/3) · rm-abc123.2". Stripped from titles found in content, so a
-# document exported from the tablet and pushed again does not carry its old ID in its new name.
-_TABLET_SUFFIX = re.compile(r"(?:\s*\(\d+/\d+\))?\s*·\s*" + render.ID_PATTERN.pattern + r"\s*$")
 
 
 class PushError(ValueError):
@@ -99,12 +97,6 @@ class Part:
     layout: dict | None = None  # how its pages came out (PDFs and rendered content), for the push result
 
 
-def clean_title(title: str | None) -> str | None:
-    """A title as a person would give it: whitespace trimmed, no tablet ID suffix; None if empty."""
-    title = _TABLET_SUFFIX.sub("", (title or "").strip()).strip()
-    return title or None
-
-
 def resolve_title(given: str | None, source: Source, default: str | None = None) -> str:
     """The title a push uses: the one given, else what the content says, else `default` (e.g. a
     file name), else "Untitled"."""
@@ -136,13 +128,11 @@ class _Rendered(Source):
     takes = frozenset({"ready_selector"})
 
     async def _render(self, base_id: str, title: str, options: Options, **content) -> list[Part]:
-        from .cloud import pdf_files
-
         pdf, cuts = await render.render_tall_pdf(base_id, title, ready_selector=options.ready_selector, **content)
         layout = {"layout": "tall", "pages": len(cuts) + 1}
         if cuts:
             layout["cuts"] = [{"at_mm": round(c.at / render.PX_PER_MM), "by": c.by} for c in cuts]
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
+        return [Part(base_id, tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
 
 
 @dataclass
@@ -232,8 +222,6 @@ class PdfSource(Source):
             return None
 
     async def prepare(self, base_id, title, *, options, settings):
-        from .cloud import pdf_files
-
         pdf, layout = self.pdf, {"layout": "pages"}
         if options.layout == "tall":
             from .joinpdf import join_pages
@@ -241,7 +229,7 @@ class PdfSource(Source):
             joined = await asyncio.to_thread(join_pages, self.pdf)
             pdf, layout = joined.pdf, joined.report()
         pdf = render.passthrough_pdf(pdf, base_id, title)
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
+        return [Part(base_id, tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
 
 
 @dataclass
@@ -276,7 +264,7 @@ class RmdocSource(Source):
         return self.rmdoc.metadata.get("visibleName")
 
     async def prepare(self, base_id, title, *, options, settings):
-        from .overlay import overlay
+        from ..document.overlay import overlay
 
         doc = self.rmdoc
         files = {n[len(doc.uuid):]: b for n, b in doc.files.items()
@@ -286,7 +274,7 @@ class RmdocSource(Source):
             files[".pdf"] = original = render.stamp_id(doc.pdf, base_id, title)
         else:  # a notebook: its "original" is the pages without ink, as a pull would render them
             original = overlay(doc, rm_width=settings.rm_page_width_units).text_pdf
-        return [Part(base_id, render.tablet_title(title, base_id), files, original,
+        return [Part(base_id, tablet_title(title, base_id), files, original,
                      metadata=doc.metadata, ink=doc.ink_pages(), keep={"pushed.rmdoc": doc.to_zip()})]
 
 

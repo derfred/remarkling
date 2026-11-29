@@ -27,16 +27,16 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.staticfiles import StaticFiles
 
-from .config import get_settings
-from .core.explorer import KINDS, CacheSnapshot
-from .core.pipeline import get_bridge
-from .core.renderer import PageNotFound, Renderer
-from .core import sources
-from .core.cloud import CloudError, RemoteDoc
+from ..config import get_settings
+from .explorer import KINDS, CacheSnapshot
+from ..bridge import get_bridge
+from ..document.renderer import PageNotFound, Renderer
+from ..push import sources
+from ..tablet.cloud import CloudError, RemoteDoc
 from .mcp_server import mcp
-from .uploads import UploadError, get_uploads
+from ..push.uploads import UploadError
 
-UI_DIR = Path(__file__).parent / "web"
+UI_DIR = Path(__file__).parents[1] / "web"
 
 
 class UIFiles(StaticFiles):
@@ -196,7 +196,7 @@ def create_app() -> FastAPI:
                     "source_ref": file.filename,
                 }
             options = sources.Options(ready_selector=ready_selector or None, layout=layout)
-            result = await get_bridge().push_document(title, options=options, **kw)
+            result = await get_bridge().pusher.push(title, options=options, **kw)
         except Exception as e:
             _raise_http(e)
         return asdict(result)
@@ -206,7 +206,7 @@ def create_app() -> FastAPI:
         """The body of a create_upload URL: a PDF, HTML, Markdown or .rmdoc file, e.g. `curl -T spec.pdf <url>`.
 
         Sent again after it went through, it returns the same result and pushes nothing."""
-        uploads = get_uploads()
+        uploads = get_bridge().uploads
         try:
             grant = uploads.claim(token)
         except UploadError as e:
@@ -221,7 +221,7 @@ def create_app() -> FastAPI:
                 if len(body) > limit:
                     raise UploadError(413, f"upload larger than {get_settings().upload_max_mb} MB")
             source = sources.from_bytes(bytes(body), grant.kind)
-            result = await get_bridge().push_document(
+            result = await get_bridge().pusher.push(
                 grant.title, source=source, options=grant.options, source_ref="upload",
             )
         except BaseException as e:

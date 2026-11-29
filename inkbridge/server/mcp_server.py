@@ -9,10 +9,9 @@ from datetime import datetime, timezone
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 
-from .config import get_settings
-from .core.pipeline import NotOnTablet, get_bridge
-from .core.sources import Options
-from .uploads import get_uploads
+from ..config import get_settings
+from ..bridge import NotOnTablet, get_bridge
+from ..push.sources import Options
 
 MAX_IMAGES = 10
 
@@ -81,7 +80,7 @@ async def push_document(
     layout (PDFs): "tall" joins the pages of one flowing text that an export or print cut up; not
     for slides, scans or forms. The result's layout says what was done.
     """
-    result = await get_bridge().push_document(
+    result = await get_bridge().pusher.push(
         title,
         html=html,
         markdown=markdown,
@@ -139,7 +138,7 @@ async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf
     if not base:
         return {"error": "No base URL for uploads: set PUBLIC_URL, or call this over HTTP."}
     try:
-        token, grant = get_uploads().create(title, kind, Options(ready_selector=ready_selector, layout=layout))
+        token, grant = get_bridge().uploads.create(title, kind, Options(ready_selector=ready_selector, layout=layout))
     except ValueError as e:
         return {"error": str(e)}
     url = f"{base}/upload/{token}"
