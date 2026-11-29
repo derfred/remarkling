@@ -1,3 +1,4 @@
+import pytest
 from starlette.testclient import TestClient
 
 from inkbridge import config, uploads
@@ -9,6 +10,30 @@ from rmfixtures import line, rm_page, sample_pdf
 
 async def test_healthz_is_open(client):
     assert (await client.get("/healthz")).json() == {"ok": True}
+
+
+async def test_ready_means_the_database_answers(client, monkeypatch):
+    assert (await client.get("/readyz")).json() == {"ok": True}
+
+    def down():
+        raise RuntimeError("connection refused to secret-host")
+
+    monkeypatch.setattr(client.bridge.store, "ping", down)
+    r = await client.get("/readyz")
+    assert r.status_code == 503 and "secret-host" not in r.text
+    assert (await client.get("/healthz")).status_code == 200  # alive all the same
+
+
+def test_a_server_that_cannot_use_its_database_does_not_start(monkeypatch):
+    monkeypatch.setattr(pipeline, "_bridge", None)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    config.get_settings.cache_clear()
+    from inkbridge.api import create_app
+
+    with pytest.raises(ValueError, match="DATABASE_URL is not set"):
+        with TestClient(create_app()):
+            pass
+    config.get_settings.cache_clear()
 
 
 async def test_the_app_does_no_auth(client):

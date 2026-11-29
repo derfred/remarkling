@@ -2,8 +2,6 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
-data/
-*.sqlite3
 .env.production
 *.kubeconfig
 .env

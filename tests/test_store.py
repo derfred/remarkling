@@ -1,27 +1,9 @@
-"""Both Store backends against the same expectations. Postgres runs when TEST_DATABASE_URL is set
-(it drops and recreates the `public` schema there, so point it at a throwaway database)."""
-
-import os
-
+import psycopg
 import pytest
 
-from conftest import empty_postgres
 from inkbridge.config import Settings
-from inkbridge.core.store import MIGRATIONS, Doc, PostgresStore, SQLiteStore, migrate, open_store, sqlite_path
-
-PG_URL = os.environ.get("TEST_DATABASE_URL", "")
-
-
-@pytest.fixture(params=["sqlite", "postgres"])
-def store(request):
-    if request.param == "sqlite":
-        s = SQLiteStore(":memory:")
-    else:
-        if not PG_URL:
-            pytest.skip("TEST_DATABASE_URL not set")
-        s = empty_postgres(PG_URL)
-    yield s
-    s.close()
+from inkbridge.core import store as store_mod
+from inkbridge.core.store import MIGRATIONS, Doc, Store, open_store
 
 
 def test_round_trip_and_upsert(store):
@@ -93,7 +75,7 @@ def test_own_writes_and_ink(store):
     import time
     later = time.time() + 1
     store.ink_version_put("u", "v1", {"p": "h"})
-    store._execute("UPDATE ink_versions SET at = ?", (later + 1,))
+    store._execute("UPDATE ink_versions SET at = %s", (later + 1,))
     store.prune(later)
     assert store.page_items_get("h") and store.page_items_get("old") is None  # a kept version still names h
 
@@ -132,65 +114,127 @@ def test_text_index(store):
     assert found(["blast"]) == set() and store.text_sources() == {}
 
 
-def test_sqlite_adds_columns_to_an_old_table(tmp_path):
-    import sqlite3
+def versions(store):
+    [row] = store._fetch("SELECT version, compatible FROM schema_version")
+    return row["version"], row["compatible"]
 
-    path = tmp_path / "old.sqlite3"
-    with sqlite3.connect(path) as conn:
-        conn.execute("CREATE TABLE docs (doc_id TEXT PRIMARY KEY, base_id TEXT NOT NULL, title TEXT NOT NULL, "
-                     "source_kind TEXT NOT NULL, source_ref TEXT, rm_uuid TEXT, rm_hash TEXT, status TEXT NOT NULL, "
-                     "trilium_note_id TEXT, trilium_url TEXT, pushed_at REAL, pulled_at REAL, feedback TEXT, dir TEXT)")
-        conn.execute("INSERT INTO docs (doc_id, base_id, title, source_kind, status) "
-                     "VALUES ('rm-old000', 'rm-old000', 'Old', 'pdf', 'pulled')")
-    store = SQLiteStore(path)
-    old = store.get("rm-old000")
-    assert old.title == "Old"
-    old.source_ref = "x"
-    store.upsert(old)
-    store.close()
-    assert SQLiteStore(path).get("rm-old000").source_ref == "x"  # reopening does not migrate twice
+
+def release(monkeypatch, migrations, breaking=()):
+    """Stand in for a release that knows these migrations."""
+    monkeypatch.setattr(store_mod, "MIGRATIONS", list(migrations))
+    monkeypatch.setattr(store_mod, "BREAKING", set(breaking))
+
+
+def test_the_live_schema_is_upgraded_with_its_rows(db_url, monkeypatch):
+    """From 5, what main ran before the bridge: every row and column stays."""
+    release(monkeypatch, MIGRATIONS[:5])
+    with psycopg.connect(db_url, autocommit=True) as conn:  # as that release did it: no `compatible` then
+        for stmt in store_mod._statements(store_mod.SCHEMA):
+            conn.execute(stmt)
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)")
+        for step in MIGRATIONS[:5]:
+            for stmt in store_mod._statements(step):
+                conn.execute(stmt)
+        conn.execute("INSERT INTO docs (doc_id, base_id, title, source_kind, status, rm_uuid, feedback) "
+                     "VALUES ('rm-old000', 'rm-old000', 'Old', 'pdf', 'pulled', 'u', '{}')")
+    release(monkeypatch, ALL)
+    s = Store(db_url)
+    assert s.get("rm-old000").title == "Old" and versions(s) == (len(ALL), 0)
+    doc = s.get("rm-old000")
+    doc.title = "New"
+    s.upsert(doc)
+    s.close()
+    again = Store(db_url)  # reopening does not migrate twice
+    assert again._fetch("SELECT title, feedback FROM docs") == [{"title": "New", "feedback": "{}"}]
+    again.close()
+
+
+ALL = list(MIGRATIONS)
 
 
 def test_schema_version_is_recorded(store):
-    assert store._fetch("SELECT version FROM schema_version") == [{"version": len(MIGRATIONS)}]
+    assert versions(store) == (len(MIGRATIONS), 0)
 
 
-def test_migrations_apply_once_in_order():
-    import sqlite3
-
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
-    steps = ["CREATE TABLE t (a {float})", "ALTER TABLE t ADD COLUMN b TEXT; INSERT INTO t (a, b) VALUES (1.5, 'x')"]
-    assert migrate(conn.execute, "REAL", steps[:1]) == 1
-    assert migrate(conn.execute, "REAL", steps) == 2
-    assert migrate(conn.execute, "REAL", steps) == 2  # nothing left to run
-    assert [tuple(r) for r in conn.execute("SELECT a, b FROM t")] == [(1.5, "x")]
-    assert conn.execute("SELECT version FROM schema_version").fetchall()[0][0] == 2
-
-
-def test_failed_sqlite_migration_rolls_back(tmp_path, monkeypatch):
-    from inkbridge.core import store as store_mod
-
-    path = tmp_path / "x.sqlite3"
-    SQLiteStore(path).close()
-    monkeypatch.setattr(store_mod, "MIGRATIONS", MIGRATIONS + ["CREATE TABLE extra (a TEXT); SELECT nope FROM missing"])
-    with pytest.raises(Exception, match="missing"):
-        SQLiteStore(path)
-    monkeypatch.setattr(store_mod, "MIGRATIONS", MIGRATIONS)
-    s = SQLiteStore(path)
-    assert s._fetch("SELECT version FROM schema_version") == [{"version": len(MIGRATIONS)}]
-    assert not s._fetch("SELECT name FROM sqlite_master WHERE name = 'extra'")
+def test_a_failed_migration_rolls_back(db_url, store, monkeypatch):
+    release(monkeypatch, ALL + ["CREATE TABLE extra (a TEXT); SELECT nope FROM missing"])
+    with pytest.raises(psycopg.Error, match="missing"):
+        Store(db_url)
+    release(monkeypatch, ALL)
+    s = Store(db_url)
+    assert versions(s) == (len(ALL), 0)
+    assert s._fetch("SELECT to_regclass('extra') AS t") == [{"t": None}]
     s.close()
 
 
-def test_database_newer_than_code_is_refused(tmp_path):
-    path = tmp_path / "x.sqlite3"
-    s = SQLiteStore(path)
-    s._execute("UPDATE schema_version SET version = ?", (len(MIGRATIONS) + 1,))
+def test_migrations_apply_once_in_order(db_url, store, monkeypatch):
+    one = ALL + ["CREATE TABLE t (a INTEGER)"]
+    two = one + ["ALTER TABLE t ADD COLUMN b TEXT; INSERT INTO t (a, b) VALUES (1, 'x')"]
+    for steps in (one, two, two):
+        release(monkeypatch, steps)
+        Store(db_url).close()
+    assert store._fetch("SELECT a, b FROM t") == [{"a": 1, "b": "x"}]
+    assert versions(store) == (len(two), 0)
+
+
+def test_an_older_release_runs_on_a_schema_that_only_added_things(db_url, store, monkeypatch, caplog):
+    store.upsert(Doc("rm-aaaaaa", "rm-aaaaaa", "Kept", "pdf"))
+    newer = ALL + ["ALTER TABLE docs ADD COLUMN extra TEXT", "CREATE TABLE more (a TEXT)"]
+    release(monkeypatch, newer)
+    Store(db_url).close()
+
+    release(monkeypatch, ALL)  # rolled back
+    old = Store(db_url)
+    assert "newer release" in caplog.text
+    assert old.get("rm-aaaaaa").title == "Kept"
+    old.upsert(Doc("rm-bbbbbb", "rm-bbbbbb", "Written", "pdf"))
+    assert versions(old) == (len(newer), 0)  # not set back: rolling forward again applies nothing twice
+    old.close()
+    release(monkeypatch, newer)
+    s = Store(db_url)
+    assert s.get("rm-bbbbbb").title == "Written"
     s.close()
-    with pytest.raises(RuntimeError, match="newer than this release"):
-        SQLiteStore(path)
+
+
+def test_an_older_release_refuses_a_schema_that_breaks_it(db_url, store, monkeypatch):
+    n = len(ALL)
+    newer = ALL + ["CREATE TABLE a1 (a TEXT)", "ALTER TABLE docs DROP COLUMN pulled_at", "CREATE TABLE a2 (a TEXT)"]
+    release(monkeypatch, newer, {n + 2})
+    Store(db_url).close()
+    assert versions(store) == (n + 3, n + 2)
+    release(monkeypatch, ALL)
+    with pytest.raises(RuntimeError, match=f"needs a release that knows {n + 2}; this one knows {n}"):
+        Store(db_url)
+    release(monkeypatch, newer[:-1], {n + 2})  # knows the breaking step, not the harmless one after it
+    Store(db_url).close()
+
+
+def test_processes_starting_together_migrate_once(db_url):
+    import threading
+
+    errors, stores = [], []
+
+    def start():
+        try:
+            stores.append(Store(db_url))
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=start) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(stores) == 6 and versions(stores[0]) == (len(ALL), 0)
+    for s in stores:
+        s.close()
+
+
+def test_a_dropped_connection_is_reopened(store):
+    store.upsert(Doc("rm-aaaaaa", "rm-aaaaaa", "A", "pdf"))
+    store._conn.close()
+    assert store.get("rm-aaaaaa").title == "A"
+    store.ping()
 
 
 def test_cache(store):
@@ -207,42 +251,15 @@ def test_cache(store):
     assert store.cache_get_many(["x:5", "x:6", "y:1"]) == {"x:5": 5, "y:1": "other"}
 
 
-def test_schema_creation_is_idempotent(store):
-    if isinstance(store, SQLiteStore):
-        pytest.skip("in-memory SQLite has nothing to reopen")
-    store.upsert(Doc("rm-dddddd", "rm-dddddd", "D", "html"))
-    again = PostgresStore(PG_URL)
-    assert again.get("rm-dddddd").title == "D"
-    again.close()
-
-
-def test_open_store_selects_backend(tmp_path):
-    s = open_store(Settings(data_dir=tmp_path, database_url=""))
-    assert isinstance(s, SQLiteStore) and s.path == tmp_path / "inkbridge.sqlite3"
+def test_open_store(db_url):
+    s = open_store(Settings(database_url=db_url))
+    s.ping()
     s.close()
+    with pytest.raises(ValueError, match="not set"):
+        open_store(Settings(database_url=""))
     with pytest.raises(ValueError, match="mysql:") as err:
-        open_store(Settings(data_dir=tmp_path, database_url="mysql://u:secret@h/db"))
+        open_store(Settings(database_url="mysql://u:secret@h/db"))
     assert "secret" not in str(err.value)
-
-    s = open_store(Settings(data_dir=tmp_path, database_url=f"sqlite:///{tmp_path}/sub/x.db"))
-    assert isinstance(s, SQLiteStore) and s.path == tmp_path / "sub" / "x.db"
-    s.close()
-
-
-@pytest.mark.parametrize("url, path", [
-    ("sqlite:///data/x.db", "data/x.db"),
-    ("sqlite:////data/x.db", "/data/x.db"),
-    ("sqlite://", ":memory:"),
-    ("sqlite:///:memory:", ":memory:"),
-])
-def test_sqlite_path(url, path):
-    assert sqlite_path(url) == path
-
-
-@pytest.mark.parametrize("url", ["sqlite:/x.db", "sqlite://x.db", "sqlite:///", "sqlite:///x.db?mode=ro"])
-def test_sqlite_path_rejects(url):
-    with pytest.raises(ValueError):
-        open_store(Settings(database_url=url))
 
 
 def test_upload_grants(store):

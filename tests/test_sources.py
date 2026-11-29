@@ -92,13 +92,13 @@ def test_title_resolution_drops_old_tablet_ids():
     assert resolve_title(None, RmdocSource(exported)) == "Spec"
 
 
-async def test_rmdoc_parts_keep_strokes_and_stamp_the_pdf(tmp_path):
+async def test_rmdoc_parts_keep_strokes_and_stamp_the_pdf():
     from inkbridge.config import Settings
     from rmfixtures import rmdoc
 
     source = rmdoc(sample_pdf(), [rm_page([line([(0, 300), (10, 310)])])], name="Old")
     source.files[f"{source.uuid}.local"] = b"{}"
-    part = await RmdocSource(source).prepare("rm-new234", "New", options=sources.Options(), settings=Settings(data_dir=tmp_path))
+    part = await RmdocSource(source).prepare("rm-new234", "New", options=sources.Options(), settings=Settings())
     assert part.name == "New · rm-new234"
     assert read_id(part.files[".pdf"]) == "rm-new234"
     assert set(part.files) == {".pdf", ".content", f"/{source.page_ids()[0]}.rm"}  # no .local, no .metadata

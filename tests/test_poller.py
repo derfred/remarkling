@@ -124,3 +124,25 @@ async def test_safety_poll_while_connected():
     finally:
         await stop(task)
 
+
+async def test_ready_once_the_database_is_open(monkeypatch, tmp_path):
+    ready = tmp_path / "ready"
+    ready.touch()  # left by a run before
+    monkeypatch.setattr(poller, "READY_FILE", ready)
+    seen = []
+
+    async def run(bridge, settings):
+        seen.append(ready.exists())
+
+    monkeypatch.setattr(poller, "run", run)
+
+    def refused():
+        raise RuntimeError("schema too new")
+
+    monkeypatch.setattr(poller, "get_bridge", refused)
+    with suppress(RuntimeError):
+        await poller.run_forever()
+    assert seen == [] and not ready.exists()
+    monkeypatch.setattr(poller, "get_bridge", lambda: None)
+    await poller.run_forever()
+    assert seen == [True]

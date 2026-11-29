@@ -37,7 +37,7 @@ it. Keep `version` from the response: it is the `since` for next time. Rects are
     curl -s "$B/api/changes?since=$C&wait=300&quiet=120&kind=ink"   # returns when there is something
 
 Pass the returned `cursor` next time. `wait` is at most 300 s: run it in the background and ask again when it
-comes back empty. `quiet=120` holds events back for two minutes and joins the ink written to one document without a
+comes back empty, or with an error (a restart cuts it short); with the same cursor nothing is missed. `quiet=120` holds events back for two minutes and joins the ink written to one document without a
 longer pause, so you get finished writing; use the same value throughout. An ink event's `from` is the
 `since` to read it with. Filters: `doc`, `folder`, `kind` (comma list), `own=true` to include your own side's writes,
 which are left out. Kinds: {kinds}. `opened` comes only when asked for.

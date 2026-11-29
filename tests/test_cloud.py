@@ -14,7 +14,6 @@ from inkbridge.core.cloud import (
     parse_notification,
     sha256,
 )
-from inkbridge.core.store import SQLiteStore
 from fakes import Client, FakeCloud
 from rmfixtures import sample_pdf
 
@@ -174,10 +173,10 @@ def _transport(fake, store=None, client=None):
     return Client("device", "https://auth.test", "https://sync.test", client=client, cache=store)
 
 
-async def test_unchanged_root_costs_one_request():
+async def test_unchanged_root_costs_one_request(store):
     fake = FakeCloud()
     seen, client = _counting(fake)
-    t = _transport(fake, SQLiteStore(":memory:"), client)
+    t = _transport(fake, store, client)
     u = await t.upload_pdf(sample_pdf(), "Spec", "Outbox")
     await t.listed("Outbox")
 
@@ -186,8 +185,8 @@ async def test_unchanged_root_costs_one_request():
     assert seen == [("GET", "/sync/v4/root")]
 
 
-async def test_restart_reads_indexes_from_the_store():
-    fake, store = FakeCloud(), SQLiteStore(":memory:")
+async def test_restart_reads_indexes_from_the_store(store):
+    fake = FakeCloud()
     first = _transport(fake, store)
     u = await first.upload_pdf(sample_pdf(), "Spec", "Outbox")
 
@@ -206,9 +205,9 @@ async def test_restart_reads_indexes_from_the_store():
     assert any(p.startswith("/sync/v3/files/") for m, p in seen)
 
 
-async def test_changed_root_fetches_only_changed_entries():
+async def test_changed_root_fetches_only_changed_entries(store):
     fake = FakeCloud()
-    ours, tablet = _transport(fake, SQLiteStore(":memory:")), _transport(fake, SQLiteStore(":memory:"))
+    ours, tablet = _transport(fake, store), _transport(fake)
     for i in range(3):
         await ours.upload_pdf(sample_pdf(), f"Spec {i}", "Outbox")
     docs = await ours.listed("Outbox")
@@ -222,8 +221,8 @@ async def test_changed_root_fetches_only_changed_entries():
     assert ours.blob_fetches - before == 5
 
 
-async def test_store_keeps_only_blobs_of_the_current_root():
-    fake, store = FakeCloud(), SQLiteStore(":memory:")
+async def test_store_keeps_only_blobs_of_the_current_root(store):
+    fake = FakeCloud()
     t = _transport(fake, store)
     await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
     await t.move((await t.listed("Inbox"))[0].uuid, "Outbox")

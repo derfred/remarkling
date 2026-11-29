@@ -7,7 +7,7 @@ infrastructure in front of it (ingress auth, NetworkPolicy, a mesh), split by pa
   /upload/<token>             upload realm: the one-time token is the credential (see uploads.py),
                               so it must be reachable without the API realm's auth
   /docs, /redoc, /openapi.json the API's schema; no data
-  /healthz, /, /ui/           no data; the UI's calls go to /api/
+  /healthz, /readyz, /, /ui/  no data; the UI's calls go to /api/
 """
 
 from __future__ import annotations
@@ -93,6 +93,7 @@ async def _handle(request: Request, e: Exception):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    get_bridge()  # opens (and migrates) the database: a server that cannot use it does not start
     async with mcp.session_manager.run():
         yield
     await get_bridge().aclose()
@@ -107,6 +108,18 @@ def create_app() -> FastAPI:
 
     @app.get("/healthz")
     async def healthz():
+        """The process is alive."""
+        return {"ok": True}
+
+    @app.get("/readyz")
+    def readyz():
+        """The process can serve: its database answers. (Not the reMarkable cloud: an outage there
+        should neither take the service down nor block a rollout.)"""
+        try:
+            get_bridge().store.ping()
+        except Exception as e:
+            log.warning("not ready", exc_info=e)
+            return JSONResponse({"ok": False, "detail": "database unavailable"}, 503)
         return {"ok": True}
 
     app.include_router(routes.router)

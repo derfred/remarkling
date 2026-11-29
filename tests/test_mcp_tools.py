@@ -107,7 +107,7 @@ async def test_mistakes_are_tool_errors(bridge, tablet):
             await mcp.call_tool(name, args)
 
 
-async def test_create_upload(bridge, client, monkeypatch, tmp_path):
+async def test_create_upload(bridge, client, monkeypatch):
     result, _ = await call("create_upload", title="Spec", folder="/Work", context={"a": 1})
     assert result["upload_url"].startswith("https://ink.test/upload/")
     assert result["command"].endswith(f"-T <file> '{result['upload_url']}'")
@@ -124,7 +124,7 @@ async def test_create_upload(bridge, client, monkeypatch, tmp_path):
         with pytest.raises(ToolError, match=message):
             await mcp.call_tool("create_upload", args)
     # No PUBLIC_URL and no HTTP request to take the URL from.
-    monkeypatch.setattr(mcp_server, "get_settings", lambda: config.Settings(data_dir=tmp_path, public_url=""))
+    monkeypatch.setattr(mcp_server, "get_settings", lambda: config.Settings(public_url=""))
     with pytest.raises(ToolError, match="PUBLIC_URL"):
         await mcp.call_tool("create_upload", {})
 

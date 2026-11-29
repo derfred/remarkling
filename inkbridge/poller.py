@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import tempfile
 import time
+from pathlib import Path
 
 from . import logs
 from .config import Settings, get_settings
@@ -28,6 +30,10 @@ MAX_BACKOFF_S = 300.0
 INDEX_PAUSE_S = 0.2
 # A connection that stayed up this long resets the reconnect backoff.
 STABLE_S = 60.0
+
+
+# Exists while the poller runs: its readiness probe, so a rollout waits for it (deploy/jsonnet).
+READY_FILE = Path(tempfile.gettempdir()) / "poller-ready"
 
 
 class Listener:
@@ -131,7 +137,10 @@ async def run_index(bridge: InkBridge, due: asyncio.Event) -> None:
 
 
 async def run_forever() -> None:
-    await run(get_bridge(), get_settings())
+    READY_FILE.unlink(missing_ok=True)
+    bridge = get_bridge()  # opens (and migrates) the database: a poller that cannot use it does not start
+    READY_FILE.touch()
+    await run(bridge, get_settings())
 
 
 def main() -> None:

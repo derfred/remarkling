@@ -12,7 +12,7 @@ async def run(bridge):
 
 def rows(bridge, u):
     return {(r["kind"], r["page"]): r["text"] for r in
-            bridge.store._fetch("SELECT * FROM texts WHERE rm_uuid = ?", (u,))}
+            bridge.store._fetch("SELECT * FROM texts WHERE rm_uuid = %s", (u,))}
 
 
 async def test_indexes_print_typed_text_and_highlights_once(bridge, tablet):

@@ -5,16 +5,15 @@ from starlette.testclient import TestClient
 from inkbridge import config
 from inkbridge.core import pipeline
 from inkbridge.core.explorer import CacheSnapshot
-from inkbridge.core.store import Doc, SQLiteStore
+from inkbridge.core.store import Doc
 from inkbridge.core.cloud import CACHE_PREFIX
 from fakes import Client, FakeCloud, transport
 from rmfixtures import sample_pdf
 
 
 @pytest.fixture
-async def filled():
+async def filled(store):
     """A store whose cache holds a listed library: Inbox/Spec, Outbox/Notes, plus one trashed doc."""
-    store = SQLiteStore(":memory:")
     fake = FakeCloud()
     t = Client("device", "https://auth.test", "https://sync.test",
                        client=httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)), cache=store)
@@ -24,7 +23,6 @@ async def filled():
     store.upsert(Doc("rm-abcdef", "rm-abcdef", "Spec", "pdf", rm_uuid=spec, status="pushed", pushed_at=1.0))
     yield store, spec, notes
     await t.aclose()
-    store.close()
 
 
 async def test_snapshot_rebuilds_library(filled):
@@ -71,8 +69,8 @@ async def test_summary_and_blobs(filled):
     assert snap.blob_detail(meta_key)["value"]["visibleName"] == "Spec · rm-abcdef"
 
 
-def test_empty_cache():
-    snap = CacheSnapshot(SQLiteStore(":memory:"))
+def test_empty_cache(store):
+    snap = CacheSnapshot(store)
     assert snap.library() == []
     assert snap.summary()["root"] is None
 
@@ -91,9 +89,8 @@ def ui_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def client(filled, ui_dir, tmp_path, monkeypatch):
+def client(filled, ui_dir, monkeypatch):
     store, spec, _ = filled
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
     config.get_settings.cache_clear()
     bridge = pipeline.InkBridge(config.get_settings(), store, transport(FakeCloud()))
     monkeypatch.setattr(pipeline, "_bridge", bridge)
@@ -137,8 +134,7 @@ def test_api_routes(client):
     assert client.get("/api/cache/blobs?kind=bogus").status_code == 422
 
 
-async def test_sync_fills_the_cache_including_content():
-    store = SQLiteStore(":memory:")
+async def test_sync_fills_the_cache_including_content(store):
     fake = FakeCloud()
     client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
     writer = Client("device", "https://auth.test", "https://sync.test", client=client)  # no cache
@@ -156,7 +152,7 @@ async def test_sync_fills_the_cache_including_content():
     assert snap.summary()["library"]["uncached"] == 0
     assert {n["name"]: n["page_count"] for n in snap.library() if n["type"] == "document"} == {"Spec": 1, "Notes": 1}
 
-    store._execute("DELETE FROM cache WHERE key = ?", (CACHE_PREFIX + r["root"],))
+    store._execute("DELETE FROM cache WHERE key = %s", (CACHE_PREFIX + r["root"],))
     again = await t.sync()  # the unchanged-root memo is bypassed, so a missing row is refetched
     assert again["fetched"] == 1
     assert (await t.sync())["fetched"] == 0

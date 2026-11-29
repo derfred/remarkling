@@ -15,6 +15,11 @@ from . import logs
 from .config import get_settings
 
 
+# How long open requests get to finish on shutdown: long polls on /api/changes would otherwise hold the
+# process until it is killed. Their clients reconnect.
+SHUTDOWN_S = 15
+
+
 async def _push(args) -> None:
     from .core import sources
     from .core.pipeline import get_bridge
@@ -79,7 +84,8 @@ def main(argv: list[str] | None = None) -> None:
         import uvicorn
 
         # log_config=None: keep our JSON handler instead of uvicorn's own format.
-        uvicorn.run("inkbridge.api:app", host=args.host, port=args.port, proxy_headers=True, log_config=None)
+        uvicorn.run("inkbridge.api:app", host=args.host, port=args.port, proxy_headers=True, log_config=None,
+                    timeout_graceful_shutdown=SHUTDOWN_S)
     elif args.cmd == "poller":
         from .poller import main as poller_main
 

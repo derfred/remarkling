@@ -242,7 +242,7 @@ def parse_notification(raw: str | bytes) -> dict:
 
 
 class BlobCache:
-    """Blobs keyed by hash, in the document store (SQLite or Postgres), which the server and the
+    """Blobs keyed by hash, in the document store (Postgres), which the server and the
     poller share and which survives restarts. A blob never changes once stored, so entries never
     go stale; `retain` drops the ones the current root no longer references.
 
