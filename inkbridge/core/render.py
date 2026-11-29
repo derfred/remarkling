@@ -12,7 +12,6 @@ import html as html_lib
 import re
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
 
 import pikepdf
 import pymupdf
@@ -99,8 +98,13 @@ BREAKS_JS = """
   const kids = Array.from(box.children).filter(el => el.getClientRects().length);
   kids.slice(1).forEach(el => gap.push(y(el)));
   const tops = sel => Array.from(document.querySelectorAll(sel)).map(y);
+  // Answer areas: boxes the content names, so ink in them can be told by name (see place_areas).
+  const areas = Array.from(document.querySelectorAll('[data-answer]'))
+    .filter(el => el.getClientRects().length)
+    .map(el => { const r = el.getBoundingClientRect();
+                 return {name: el.dataset.answer, rect: [r.left + window.scrollX, y(el), r.right + window.scrollX, bottom(el)]}; });
   return {height: document.documentElement.scrollHeight, hard, prefer, avoid, gap,
-          h2: tops('h2'), h3: tops('h3')};
+          h2: tops('h2'), h3: tops('h3'), areas};
 }
 """
 
@@ -158,6 +162,21 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
     return cuts
 
 
+def place_areas(areas: list[dict], bounds: list[float]) -> list[dict]:
+    """Answer areas (name, rect in px of the whole content) on the pages cut at `bounds`: {name,
+    page (0-based), rect in points}. One that a cut divides is on both pages."""
+    out = []
+    for i, (start, end) in enumerate(zip(bounds, bounds[1:])):
+        top = CUT_MARGIN_PX if i else 0
+        for a in areas:
+            x0, y0, x1, y1 = a["rect"]
+            y0, y1 = max(y0, start), min(y1, end)
+            if a["name"] and y0 < y1:
+                out.append({"name": a["name"], "page": i,
+                            "rect": [round(v * PT_PER_PX, 2) for v in (x0, y0 - start + top, x1, y1 - start + top)]})
+    return out
+
+
 def markdown_to_html(markdown: str, title: str) -> str:
     md = MarkdownIt("commonmark", {"html": True, "linkify": False, "typographer": True}).enable(
         ["table", "strikethrough"]
@@ -201,8 +220,9 @@ async def render_tall_pdf(
     url: str | None = None,
     ready_selector: str | None = None,
     timeout_ms: int = 30_000,
-) -> tuple[bytes, list[Cut]]:
-    """Render HTML (or a public URL) to one PDF of tall pages, cut where plan_pages says; returns it and the cuts."""
+) -> tuple[bytes, list[Cut], list[dict]]:
+    """Render HTML (or a public URL) to one PDF of tall pages, cut where plan_pages says; returns it,
+    the cuts and the answer areas (see place_areas)."""
     from playwright.async_api import async_playwright
 
     if (html is None) == (url is None):
@@ -230,6 +250,10 @@ async def render_tall_pdf(
             # Pages after a cut get a margin above and below, so they need that much less content.
             cuts = plan_pages(height, marks, cap=HEIGHT_CAP_PX - 2 * CUT_MARGIN_PX)
             bounds = [0.0, *(c.at for c in cuts), float(height)]
+            if cuts:
+                # The cuts are ours now: left in, the browser would break there too, pushing the rest
+                # of the content down and out of its window.
+                await page.add_style_tag(content="* { break-before: auto !important; break-after: auto !important; }")
 
             windows = []
             for start, end in zip(bounds, bounds[1:]):
@@ -249,7 +273,7 @@ async def render_tall_pdf(
                     page_ranges="1",
                 ))
             data = windows[0] if len(windows) == 1 else stack_windows(windows)
-            return stamp_id(data, doc_id, title), cuts
+            return stamp_id(data, doc_id, title), cuts, place_areas(marks["areas"], bounds)
         finally:
             await browser.close()
 
@@ -265,17 +289,6 @@ def stamp_id(pdf: bytes, doc_id: str, title: str | None = None) -> bytes:
         out = io.BytesIO()
         doc.save(out)
         return out.getvalue()
-
-
-def read_id(pdf: bytes) -> str | None:
-    import io
-
-    try:
-        with pikepdf.open(io.BytesIO(pdf)) as doc:
-            value = doc.docinfo.get(ID_KEY)
-            return str(value) if value is not None else None
-    except pikepdf.PdfError:
-        return None
 
 
 def passthrough_pdf(pdf: bytes, doc_id: str, title: str) -> bytes:
@@ -296,14 +309,3 @@ def passthrough_pdf(pdf: bytes, doc_id: str, title: str) -> bytes:
 def tablet_title(title: str, doc_id: str, part: int = 0, parts: int = 1) -> str:
     suffix = f" ({part}/{parts})" if parts > 1 else ""
     return f"{title}{suffix} · {doc_id}"
-
-
-def id_from_title(name: str) -> str | None:
-    m = ID_PATTERN.search(name)
-    return m.group(0) if m else None
-
-
-def write(path: Path, data: bytes) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return path

@@ -1,34 +1,27 @@
 # remarkling — reMarkable Ink Bridge
 
-Push HTML, Markdown, PDF or a URL to a reMarkable tablet as one continuous scrolling page, mark it up
-by hand, then pull the markup back as structured feedback into Trilium and Claude conversations.
+A bridge between agents and a reMarkable tablet: find and read any document on it, push HTML,
+Markdown, PDFs and URLs to it, get handwriting back, and follow what changes.
 
 ```
-push:  chat / Shortcut / CLI ─▶ render tall PDF + rm-xxxxxx ID ─▶ /Inbox on the tablet
-track: every poll ─▶ .rm hashes of each pushed doc, in any folder ─▶ has_new_ink, changed pages
-pull:  pull_document(id), doc stays put ─┐
-       /Outbox (no agent) ───────────────┴▶ download .rmdoc ─▶ strokes over original ─▶ strips + highlights
-                                            (Outbox docs then move to /Archive)
-interpret: pulled ink ─▶ Claude vision per strip ─▶ marks, notes, summary (optional)
-                                                   ├─▶ Trilium note (+ PDFs, labels)
-                                                   └─▶ MCP get_annotations (strips as images, always)
+find:   name, tag, folder, full text ─▶ any document on the tablet, by UUID, rm-xxxxxx, path or name
+push:   chat / agent / Shortcut / CLI ─▶ render tall PDF + rm-xxxxxx ID ─▶ a folder on the tablet
+follow: cloud notification ─▶ poller ─▶ events with a cursor ─▶ GET /api/changes (long poll) / MCP changes
+read:   ink since a version ─▶ regions + printed text beside them + images ─▶ the agent reads it
+keep:   transcripts and context that agents store, for search and for the next agent
 ```
 
-Pulling needs only the reMarkable transport. Interpretation runs after it, on the files the pull
-saved (`ink.rmdoc` keeps the raw strokes), and only when `ANTHROPIC_API_KEY` is set; without it a
-pulled doc's interpretation is `off` and an agent reads the strip images itself. A failure in
-either stage is stored on the doc (stage, error, attempt count) and shown by `poll_now`,
-`list_returned` and `get_annotations`. The same version is retried after 1, 2, 4 ... minutes, at
-most every 6 hours; a new version (more ink) is retried at once.
+It holds no logic of its own about what ink means or what to do about it: no handwriting
+recognition, no filing. That is up to the agents using it.
 
-A pushed document is tracked by its reMarkable UUID wherever the user files it. Its ink is the set
-of `.rm` file hashes in its cloud index: opening or moving a doc gives it a new version but leaves
-those alone, so they tell new strokes from everything else, and checking them downloads nothing
-(the indexes are cached). `poll()` records them for every tracked doc and reports the docs whose
-ink changed; `document_status` and `list_documents` check on demand and say which pages have ink
-not yet pulled. `pull_document` pulls only when the ink differs from the last pull and leaves the
-doc where it is, then interprets in the background (its own lock: a pull never waits for a model
-call). A doc deleted or trashed on the tablet stops being tracked; `remove_document` trashes one.
+Agents with a shell use the HTTP API; its instructions are [inkbridge/guide.md](inkbridge/guide.md),
+served at `/api/guide`. The MCP tools are a thin layer over the same methods, for agents without one.
+
+Nothing is tracked by folder: a document is followed by its reMarkable UUID wherever the user files
+it. Its ink is the set of `.rm` file hashes in its cloud index: opening or moving a document gives
+it a new version but leaves those alone, so they tell new strokes from everything else. An ink
+version names one such set. The stroke IDs inside a page are stable, so "what is new since version
+X" is answered per stroke.
 
 ## Layout
 
@@ -36,29 +29,34 @@ call). A doc deleted or trashed on the tablet stops being tracked; `remove_docum
 inkbridge/
   core/
     sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), push options, type detection
-    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, stamp /InkBridgeId
+    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, answer areas
+    joinpdf.py     # a PDF's pages joined into tall ones, on request
+    addpages.py    # pages added at the end of a document
     cloud.py       # reMarkable cloud client (sync15 blob API, notifications websocket)
-    rmdoc.py       # a document's files (.rmdoc contents): metadata, content, PDF, page .rm
+    library.py     # every document and folder: lookup by reference, listing, filters
+    changes.py     # the change feed: compares the library with the last state, records and serves events
+    ink.py         # ink versions, stroke IDs
+    reading.py     # text, page images, ink since a version
+    textindex.py   # full text of the library, kept up to date by the poller
+    rmdoc.py       # a document's files (.rmdoc contents): metadata, content, PDF, page .rm, page order
     scene.py       # .rm (v6) page -> strokes with per-point pen data, highlights, typed text (rmscene)
     renderer.py    # any document (notebooks too) -> PDF or per-page PNG, tablet page order
     pens.py        # per-pen stroke width and opacity from pressure, speed, tilt
     pagetext.py    # typed text layout; where text-anchored ink goes
     templates.py   # lined, grid and dotted page templates, redrawn from their names
-    overlay.py     # pull pipeline: annotated.pdf + 2x PNG, highlights, ink bands (on renderer.py)
-    interpret.py   # 1,400 px strips, 15% overlap, inked strips only -> Claude -> merged feedback
-    trilium.py     # ETAPI note per doc; re-pull updates in place
-    store.py       # doc state + cache: SQLiteStore or PostgresStore, chosen by DATABASE_URL
+    store.py       # everything remembered, + cache: SQLiteStore or PostgresStore, chosen by DATABASE_URL
     explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
-    pipeline.py    # push_document(), pull_document(), check_ink(); poll() = poll_outbox() + check_ink() + interpret_pending()
-  mcp_server.py    # push_document, create_upload, pull_document, document_status, list_documents,
-                   # remove_document, get_annotations, poll_now, list_returned, list_inbox
+    pipeline.py    # InkBridge: search, push, update, transcripts, changes; what every entry point calls
+  guide.md         # the HTTP API for agents, served at /api/guide
+  routes.py        # the HTTP API under /api
+  mcp_server.py    # search, read, push, create_upload, update, transcribe, remove, changes
   uploads.py       # one-time upload URLs, grants in the store (create_upload -> PUT /upload/<token>)
-  api.py           # FastAPI /push /poll /healthz, /api/cache, /api/docs, /ui + MCP at /mcp (no auth of its own)
+  api.py           # the app: routes.py, /push, /upload, /healthz, /api/cache, /ui + MCP at /mcp (no auth of its own)
+  files.py         # download names and headers
   web/             # built cache explorer UI (from web/ at the repo root; not in git)
-  poller.py        # poll() on cloud websocket notifications (timer fallback)
-  cli.py           # inkbridge push|pull|status|poll|inbox|register|serve|poller
+  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index
+  cli.py           # inkbridge push|register|serve|poller
 web/               # cache explorer UI: Svelte 5 + Tailwind CSS 4, built by Vite into inkbridge/web
-prompts/interpret.md
 deploy/jsonnet/    # Kubernetes objects as a jsonnet library; VERSION = the release version
 ```
 
@@ -68,11 +66,10 @@ deploy/jsonnet/    # Kubernetes objects as a jsonnet library; VERSION = the rele
 uv sync                          # creates .venv from uv.lock, dev group included
 uv run playwright install chromium
 uv run inkbridge register <code> # code from my.remarkable.com/device/desktop/connect
-cp .env.example .env            # fill in RM_DEVICE_TOKEN, ANTHROPIC_API_KEY
-uv run inkbridge push spec.html  # M1
-uv run inkbridge status          # tracked docs and whether they have new ink
-uv run inkbridge pull rm-xxxxxx  # fetch a doc's annotations, wherever it is on the tablet
-uv run inkbridge poll            # M2/M3: the Outbox
+cp .env.example .env             # fill in RM_DEVICE_TOKEN
+uv run inkbridge push spec.html
+uv run inkbridge serve           # the HTTP API and MCP on :8000
+uv run inkbridge poller          # the change feed and the text index
 uv run pytest
 (cd web && npm ci && npm run build)  # the cache explorer UI at /ui/; the tests don't need it
 ```
@@ -86,10 +83,37 @@ while the root hash is unchanged. An idle poll is a single `GET /sync/v4/root`.
 
 The poller does not poll on a timer when it can avoid it. It holds the cloud's notifications
 websocket open (`wss://<RM_SYNC_HOST>/notifications/ws/json/1`, override with `RM_NOTIFICATIONS_URL`).
-Every sync, including the tablet's, sends a message there, and each message triggers a
-`poll()` after a 2 s debounce. A reconnect also triggers one, to catch up on anything missed. While the
+Every sync, including the tablet's, sends a message there, and each message triggers an
+observation after a 2 s debounce. A reconnect also triggers one, to catch up on anything missed. While the
 socket is up, a safety poll runs every `POLL_FALLBACK_S` (900 s). Without a socket
 (`RM_NOTIFICATIONS_URL=off`, or while reconnecting with backoff), it polls every `POLL_INTERVAL_S` (60 s).
+
+### The change feed
+
+`Feed.observe` compares the library with the state stored at the last observation (`doc_state`) and
+appends an event per change (`events`), for every document and folder on the tablet. State and events
+move forward in one transaction, a compare-and-swap on the root hash, so a restart misses nothing
+(it reports the net change) and two observers never record a change twice. Run the poller, or there
+are no events. Writes made through the bridge are recognised by the index hash it wrote and marked
+`own`. If the tablet changes the same document before the next observation, that event counts as
+the user's.
+
+Cursors are sequence numbers that the reader keeps. With `quiet`, nothing younger than that is
+reported, and a document's ink events with shorter pauses between them are merged into the last one,
+reaching back behind the cursor if need be: what is ready is always a prefix in time, so nothing is
+reported twice or lost. Use one `quiet` per cursor.
+
+Events, ink versions and stroke lists are kept `RETENTION_DAYS` (90). A cursor that reaches back
+further is answered with `missed`, an ink version with 404. Transcripts, contexts and the text index
+are not pruned.
+
+### The text index
+
+The poller indexes the text of every document in the background, newest first: printed text of PDFs
+and EPUBs, typed text and highlighted passages. The first run downloads every PDF once (a library of
+500 documents was 1.4 GB); after that only what changed. `TEXT_INDEX=off` stops it; PDFs over
+`TEXT_INDEX_MAX_MB` (80) are left out. Searches are plain case-insensitive matches of every word on
+one page, so they need no database extension. Transcripts are searched with it.
 
 ### Logs
 
@@ -100,17 +124,15 @@ flat snake_case fields. A traceback goes into a `stack` field, with `error` and 
 
 ```json
 {"ts": "…", "level": "info", "logger": "inkbridge.poller", "msg": "notification received", "event": "SyncComplete", "source_device": "remarkable"}
-{"ts": "…", "level": "info", "logger": "inkbridge.core.cloud", "msg": "doc synced", "change": "changed", "rm_uuid": "6ae0…", "doc_name": "Spec", "location": "/Inbox", "strokes_added": 1, "strokes_removed": 1, "pages_changed": 2, "pages": "p1:+0/-1 p2:+1/-0"}
-{"ts": "…", "level": "info", "logger": "inkbridge.poller", "msg": "poll finished", "trigger": "wake", "pulled": 0, "new_ink": 1, "failed": 0, "blob_fetches": 7, "duration_s": 0.8}
+{"ts": "…", "level": "info", "logger": "inkbridge.core.changes", "msg": "doc synced", "change": "changed", "kinds": "ink", "rm_uuid": "6ae0…", "doc_name": "Spec", "location": "/Inbox", "strokes_added": 1, "strokes_removed": 1, "pages_changed": 2, "pages": "6f1c…:+0/-1 90ab…:+1/-0"}
+{"ts": "…", "level": "info", "logger": "inkbridge.poller", "msg": "poll finished", "trigger": "wake", "events": 1, "new_ink": 1, "blob_fetches": 7, "duration_s": 0.8}
 ```
 
-`doc synced` describes each document a new cloud root changed (every document on the tablet, not
-only tracked ones): `change` (`new`, `gone`, `changed`), `moved_from`/`moved_to`, `renamed_from`,
-`opened`, `page_from`/`page_to`, `metadata_changed` and `files_changed` (other changed files), and
-for ink the strokes added and removed, in total and per page in `pages`. Counting strokes costs two
-blob fetches per changed page. In Loki, after your stream selector:
+`doc synced` describes each document a new cloud root changed, once, from the poller: `change` (`new`,
+`gone`, `changed`), `kinds` (the events recorded), `moved_from`/`moved_to`, `renamed_from`, `opened`,
+`page_to`, `own`, and for ink the strokes and highlights added and removed, in total and per page in
+`pages`. Counting them costs two blob fetches per changed page. In Loki, after your stream selector:
 `| json | msg="doc synced" | strokes_added > 0`.
-Trilium is skipped until `TRILIUM_URL`, `TRILIUM_ETAPI_TOKEN` and `TRILIUM_PARENT_NOTE` are all set.
 
 ## Things to verify on the device (M0)
 
@@ -127,11 +149,16 @@ These are assumptions the code makes that only the real tablet and cloud can con
   different schema or host, fix it there.
 - **Notifications websocket.** The endpoint (`/notifications/ws/json/1` on the sync host, bearer
   user token) and message shape (`{"message": {"attributes": {"event": "SyncComplete", ...}}}`)
-  come from rmapi/rmfakecloud. Annotate a page and move it to Outbox, then check that the poller logs
+  come from rmapi/rmfakecloud. Annotate a page, then check that the poller logs
   `notification received` with `event` `SyncComplete` within seconds. If it logs `notifications unavailable`, set
   `RM_NOTIFICATIONS_URL` to the right host, or to `off` to go back to plain polling.
-- **Fixtures.** Tests use synthetic `.rm` pages built with rmscene (`tests/rmfixtures.py`). Add the
-  three hand-annotated `.rmdoc` exports to `tests/fixtures/` once M0 works.
+- **Adding pages** (`addpages.py`): that the tablet takes a PDF that grew, with the new pages listed in
+  `.content` (`cPages` with `idx` and `redir`, or the older `pages`), and a notebook page holding only
+  typed text. The formats are copied from the account's own documents, but only tested against a
+  fake cloud. What happens to strokes not synced yet is unknown, hence the one-minute rule.
+- **Metadata writes**: that the tablet picks up renames, tags and pins written to `.metadata` and
+  `.content` (moves and the trash are known to work).
+- **Fixtures.** Tests use synthetic `.rm` pages built with rmscene (`tests/rmfixtures.py`).
 
 ## Deploy (M5)
 
@@ -156,7 +183,7 @@ library and moves the pin when a new release appears.
   local remarkling = import 'github.com/derfred/remarkling/deploy/jsonnet/main.libsonnet';
   remarkling.objects(remarkling.config {
     host: 'remarkling.example.com',
-    env: { TRILIUM_URL: 'http://trilium.trilium.svc.cluster.local' },
+    env: { RETENTION_DAYS: '180' },
   })
   ```
 
@@ -166,23 +193,18 @@ library and moves the pin when a new release appears.
   the Service is exposed (see Access control). `host` is optional: the public hostname, if the
   Service is exposed under one, so `/mcp` accepts it.
 - **Credentials** come from the Secret named by `secretName` (default `remarkling-secrets`).
-  Every key becomes an env var (`inkbridge/config.py`): `RM_DEVICE_TOKEN`, `ANTHROPIC_API_KEY`,
-  and for Trilium `TRILIUM_ETAPI_TOKEN` and `TRILIUM_PARENT_NOTE`. Non-secret settings go in the
-  library's `env`. `MCP_ALLOWED_HOSTS` defaults to `host` (if set) plus the Service's in-cluster names.
+  Every key becomes an env var (`inkbridge/config.py`); `RM_DEVICE_TOKEN` is the one it needs.
+  Non-secret settings go in the library's `env`. `MCP_ALLOWED_HOSTS` defaults to `host` (if set) plus the Service's in-cluster names.
   Env is read only at start, so restart the Deployment after a credential changes.
 - **Postgres.** By default `DATABASE_URL` comes from the Secret `postgres-app`, key `uri`: what
   CloudNativePG generates for a Cluster named `postgres`. Point `database` at another Secret, or
   set it to `null` for SQLite, which also needs `storage: { persistent: true }`.
-- **Files** (`DATA_DIR`) are on an `emptyDir` by default: with Postgres, nothing there has to
-  outlive the pod. A restart drops the rendered files, so `get_annotations` then returns earlier
-  documents' feedback without their strip images. `storage: { persistent: true }` puts them on a
-  PersistentVolumeClaim instead.
+- **Files** (`DATA_DIR`): nothing but the SQLite file, if that is the store. Documents are read from
+  the cloud as they are asked for.
 
-One Deployment (`Recreate`), two containers (`server`, `poller`) sharing the data volume. Polls are
-serialised by an asyncio lock in-process and a file lock on the volume across containers. Rendered
-files are pruned after `RETENTION_DAYS` (30); feedback JSON stays in the store.
+One Deployment (`Recreate`), two containers (`server`, `poller`) that share only the database.
 
-Document state (doc IDs, reMarkable UUIDs, status, Trilium links, feedback JSON) lives in the
+Everything remembered (pushes, events, ink versions, transcripts, contexts, the text index) lives in the
 database `DATABASE_URL` names; its tables are created on start:
 
 | `DATABASE_URL`                          | Store                                         |
@@ -194,10 +216,9 @@ database `DATABASE_URL` names; its tables are created on start:
 
 The same store also holds a `cache` table: the cloud transport keeps the root, document index,
 metadata and content blobs there, keyed by hash and pruned to what the current root references, so
-the server and poller share them and a restart does not refetch the whole library. The data volume
-holds the rendered and annotated files and the cross-container poll lock; a SQLite file must sit on
-it too, so both containers see the same one, and then the volume has to be persistent. Switching
-does not migrate existing rows.
+the server and poller share them and a restart does not refetch the whole library. A SQLite file
+must sit on the data volume, so both containers see the same one, and then the volume has to be
+persistent. Switching does not migrate existing rows.
 
 Schema changes are migrations: `SCHEMA` in `store.py` is the v0.2.1 baseline, and `MIGRATIONS` is an
 append-only list of SQL steps applied in order on start, each once and in its own transaction, with
@@ -214,7 +235,7 @@ infrastructure's job, outside this repo, so it can differ per realm and per path
 
 | Realm   | Paths                                                     | Typical clients                     |
 | ------- | --------------------------------------------------------- | ----------------------------------- |
-| API     | `/api/`, `/push`, `/poll` (and `/docs`, `/openapi.json`)  | web UI, iPhone Shortcuts, REST      |
+| API     | `/api/`, `/push` (and `/docs`, `/openapi.json`)           | agents, scripts, web UI, Shortcuts  |
 | MCP     | `/mcp`                                                    | claude.ai connector, in-cluster agents |
 | upload  | `/upload/<token>`                                         | agents' shells (`curl -T`), via `create_upload` |
 | public  | `/healthz`, `/`, `/ui/`                                   | probes; the UI's static files (no data) |
@@ -238,15 +259,12 @@ without saying so.
 Internally, restrict who can reach the Service (NetworkPolicy, or a mesh for per-path rules).
 Without either, the app is open to the internet or to every pod in the cluster.
 
-## iPhone Shortcuts (M6)
+## iPhone Shortcut (M6)
 
-- **Pull reMarkable**: Get Contents of URL, POST `https://<host>/poll`, header
-  whatever credentials your proxy asks for on `/poll` → Get Dictionary Value `count`, `titles` → if count > 0, Show
-  Notification "Pulled N: titles" (optionally open `trilium_url`), else "Nothing in Outbox".
 - **Send to reMarkable**: Show in Share Sheet for URLs and files; POST `https://<host>/push` as a form
   with `url` or `file` (and optional `title`), same credentials. A file is a PDF, HTML, Markdown or
   `.rmdoc`, told apart by its bytes, type and name, and at most `UPLOAD_MAX_MB`. The answer is
-  `{doc_id, title, tablet_paths}`.
+  `{doc_id, title, tablet_paths, ...}`. `/push` is `POST /api/docs` under its old name.
 
 ## Cache explorer
 
@@ -256,8 +274,7 @@ the raw cache entries by kind (root, index, metadata, content), and cache stats.
 holds no data. It has no login of its own: it relies on the auth proxy in front of the app (see
 Access control) and sends its session cookie with every API call. When the session lapses (a 401
 or a redirect to the proxy's sign-in) the UI reloads to sign in again. It is read-only and only as fresh as the last poll or push, until you tap the cloud button: that syncs
-the cache with the current root, fetching any index, `.metadata` or `.content` blob it lacks (a poll
-skips `.content`, which holds page counts and file types). Blobs already cached cost no request.
+the cache with the current root, fetching any index, `.metadata` or `.content` blob it lacks. Blobs already cached cost no request.
 
 The UI is a Svelte 5 app styled with Tailwind CSS 4, in `web/`. `npm run build` writes it into
 `inkbridge/web/`, which the server serves at `/ui/` (fingerprinted `assets/` cached for good,
@@ -289,7 +306,7 @@ the cloud on request, so they work for files marked "not cached". Downloaded fil
 | `/api/docs/{uuid}/rmdoc`             | the whole document as an `.rmdoc` zip                      |
 | `/api/docs/{uuid}/render.pdf`        | the whole document rendered with its ink (see below)       |
 | `/api/docs/{uuid}/pages`             | its pages in tablet order: number, page ID, PDF page behind it, ink, size |
-| `/api/docs/{uuid}/pages/{n}.png`     | page `n` (1-based) rendered; `width` in pixels (32–4000)   |
+| `/api/docs/{uuid}/pages/{n}.png`     | page `n` (1-based, or a page ID) rendered; `width` in pixels (32–4000), `top`/`bottom` in points, `ink`, `since` |
 
 ### Rendering
 
@@ -310,14 +327,9 @@ A page is drawn in layers:
    with lighter pressure, brush and calligraphy pen swelling with pressure and tilt, highlighter
    and shader translucent. Hidden layers are skipped.
 
-`.rm` pages are parsed once (`scene.py`). The pull pipeline uses the same renderer (`overlay.py`),
-so notebooks returned to the Outbox are interpreted too. Their "original" is the rendering without
-ink: the template plus typed text. Strip context comes from that ink-free rendering, so it stays
-right when pages were added on the tablet.
-
-The document page in the UI shows the rendered pages on request ("Show pages") and offers the
-rendered PDF as a download. Page previews reuse one download per document for 2 minutes; the
-rendered PDF is always fetched fresh.
+Renderings follow the document's index hash, so they are never out of date; files are fetched by
+content hash through a small in-memory cache. Documents with many inked pages have only the pages asked for
+fetched.
 
 Approximations to check against the tablet (M0):
 
@@ -343,7 +355,7 @@ the tool that takes it. They name no other service: getting content out of one (
 say) is that service's business. (For a Claude Docs doc, its `markdown` export works best: the
 `html` export is a bare fragment without CSS.)
 
-Anything big goes around the model instead of through it: a `push_document` argument passes
+Anything big goes around the model instead of through it: a `push` argument passes
 through Claude's output, which fails long before a large document is done. An agent with a shell
 calls `create_upload(title, kind)` instead and runs the command it returns:
 
@@ -359,13 +371,12 @@ retries; a failed upload can be retried with it too.
 
 An `rmdoc` is a tablet document as the desktop app or `/api/docs/{uuid}/rmdoc` exports it. It goes
 to `/Inbox` unchanged, a notebook's pages and any ink included, as a new copy with its own UUID; its
-PDF, if it has one, is stamped with the new doc ID. The ink it arrives with is the baseline:
-`has_new_ink` and `changed_pages` count only strokes added afterwards, though a pull renders all of
-its ink.
+PDF, if it has one, is stamped with the new doc ID. The push's `ink_version` is that of the ink it
+arrives with: read the ink since then for what was written afterwards.
 
 ### Pushing
 
-Every way in (`push_document`, `create_upload`, `POST /push`, `inkbridge push`) runs the same steps
+Every way in (MCP `push` and `create_upload`, `POST /api/docs`, `inkbridge push`) runs the same steps
 in `InkBridge.push_document`, synchronously, within the request:
 
 1. **Source** (`core/sources.py`): the content as one of `markdown`, `html`, `url`, `pdf` or `rmdoc`,
@@ -380,12 +391,13 @@ in `InkBridge.push_document`, synchronously, within the request:
 4. **Prepare**, the one step per kind: render markdown, HTML and URLs to one doc of tall pages (see
    below); add a footer to a PDF, joining its pages first with `layout="tall"`; carry over an
    `.rmdoc`'s files. Every part's PDF is stamped with its doc ID.
-5. **Record** each part as `pushing`, **upload** it to `/Inbox`, mark it `pushed`. Cloud requests are
+5. **Record** each part as `pushing`, **upload** it to `/Inbox` or the folder given, mark it `pushed`. Cloud requests are
    retried on network errors and 5xx. If an upload still fails, the parts already on the tablet are
    trashed and the records dropped, so a retry starts clean.
 
-The answer is always `{doc_id, title, tablet_paths, layout}`: `layout` says how the pages came out
-(see below), `null` for an `.rmdoc`. Errors are the same for every route and kind: 415 for a file
+The answer is always `{doc_id, title, tablet_paths, layout, uuid, ink_version}`: `layout` says how the
+pages came out (see below), `null` for an `.rmdoc`. `replaces` and `context` are kept with the document,
+and so are the boxes of `data-answer` elements (`render.place_areas`), which ink reads report by name. Errors are the same for every route and kind: 415 for a file
 that is not the kind it was sent as, 400 for one that is but cannot be used (or an option for a kind
 it does not apply to, such as a `ready_selector` for a PDF), 413 for one over `UPLOAD_MAX_MB`,
 502 when the reMarkable cloud failed (worth a retry). An upload URL also answers 410 once expired
@@ -410,13 +422,12 @@ A page that has to be cut is cut at the best kind of mark in its second half, th
 kind (a `prefer` early on the page does not beat an `h2` near the limit); failing that, at the best
 mark anywhere on it; failing that, at the limit. The push response's `layout` reports the pages and
 each cut, e.g. `{"layout": "tall", "pages": 2, "cuts": [{"at_mm": 4120, "by": "prefer"}]}`.
-Docs pushed before this were split into separate docs (`rm-xxxxxx.1`, `.2`); those still pull by
-their base ID.
+Docs pushed before this were split into separate docs; name those by part (`rm-xxxxxx.1`, `.2`).
 
 ### Joining a PDF's pages (`layout="tall"`)
 
-A PDF that only exists as a PDF can still go as one tall page: `push_document(..., layout="tall")`,
-`create_upload(..., layout="tall")` (kept with the upload grant), `POST /push` with a
+A PDF that only exists as a PDF can still go as one tall page: MCP `push(..., layout="tall")`,
+`create_upload(..., layout="tall")` (kept with the upload grant), `POST /api/docs` with a
 `layout=tall` form field, or `inkbridge push file.pdf --layout tall`. It is opt-in and never
 applied unasked (`core/joinpdf.py`):
 
@@ -435,8 +446,7 @@ can't tell those apart reliably, which is why the agent decides. A table split a
 stays split: the gap below its first half remains, and a header row the export repeated appears
 again. For a Claude Docs doc the `markdown` export is still the better path.
 
-The round trip needs no folder moves: Claude keeps the doc ID from `push_document`, the user
-annotates the doc wherever it is, and when they say so Claude calls `pull_document(doc_id)`, which
-returns the annotated strips as images (and the marks, once interpreted). `document_status` and
-`list_documents(changed_only=true)` show which docs have ink not yet pulled. An MCP server cannot
-start a turn, so new ink is shown when Claude asks; `poll_now` also lists it under `changed`.
+The round trip needs no folder moves: Claude keeps the `doc_id` and `ink_version` from the push, the
+user annotates the doc wherever it is, and Claude reads the ink since that version. An MCP server
+cannot start a turn, so new ink shows when Claude asks (`changes`); an agent with a shell can wait for
+it with a background long poll on `/api/changes`.

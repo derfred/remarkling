@@ -92,10 +92,8 @@ class Part:
     doc_id: str
     name: str  # its name on the tablet, ending in the doc ID
     files: dict[str, bytes]  # relative to the document's UUID: ".pdf", ".content", "/<page>.rm", ...
-    original_pdf: bytes  # what pulls render the ink over
     metadata: dict = field(default_factory=dict)  # carried into the new .metadata (rmdoc)
-    ink: dict[str, str] | None = None  # page ID -> .rm hash it arrives with: the new-ink baseline
-    keep: dict[str, bytes] = field(default_factory=dict)  # extra files for the doc's directory
+    areas: list[dict] = field(default_factory=list)  # named answer areas (rendered content): see render.place_areas
     layout: dict | None = None  # how its pages came out (PDFs and rendered content), for the push result
 
 
@@ -138,11 +136,12 @@ class _Rendered(Source):
     async def _render(self, base_id: str, title: str, options: Options, **content) -> list[Part]:
         from .cloud import pdf_files
 
-        pdf, cuts = await render.render_tall_pdf(base_id, title, ready_selector=options.ready_selector, **content)
+        pdf, cuts, areas = await render.render_tall_pdf(
+            base_id, title, ready_selector=options.ready_selector, **content)
         layout = {"layout": "tall", "pages": len(cuts) + 1}
         if cuts:
             layout["cuts"] = [{"at_mm": round(c.at / render.PX_PER_MM), "by": c.by} for c in cuts]
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
+        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), areas=areas, layout=layout)]
 
 
 @dataclass
@@ -241,7 +240,7 @@ class PdfSource(Source):
             joined = await asyncio.to_thread(join_pages, self.pdf)
             pdf, layout = joined.pdf, joined.report()
         pdf = render.passthrough_pdf(pdf, base_id, title)
-        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), pdf, layout=layout)]
+        return [Part(base_id, render.tablet_title(title, base_id), pdf_files(pdf), layout=layout)]
 
 
 @dataclass
@@ -249,8 +248,8 @@ class RmdocSource(Source):
     """A tablet document as it is (an .rmdoc export): its PDF or notebook pages, and any ink.
 
     It becomes a new document with its own UUID. Its PDF, if it has one, is stamped with the new
-    doc ID. The ink it arrives with is the baseline: has_new_ink and changed_pages count only
-    strokes added after the push, though a pull renders all of it.
+    doc ID. The push's result gives the version of the ink it arrives with, to ask for what is new
+    since.
     """
 
     rmdoc: RmDoc
@@ -276,18 +275,13 @@ class RmdocSource(Source):
         return self.rmdoc.metadata.get("visibleName")
 
     async def prepare(self, base_id, title, *, options, settings):
-        from .overlay import overlay
-
         doc = self.rmdoc
         files = {n[len(doc.uuid):]: b for n, b in doc.files.items()
                  if n.startswith((doc.uuid + ".", doc.uuid + "/")) and not n.endswith((".local", ".metadata"))}
         if doc.pdf:
             # Only the document info changes: pages, and so the strokes over them, stay put.
-            files[".pdf"] = original = render.stamp_id(doc.pdf, base_id, title)
-        else:  # a notebook: its "original" is the pages without ink, as a pull would render them
-            original = overlay(doc, rm_width=settings.rm_page_width_units).text_pdf
-        return [Part(base_id, render.tablet_title(title, base_id), files, original,
-                     metadata=doc.metadata, ink=doc.ink_pages(), keep={"pushed.rmdoc": doc.to_zip()})]
+            files[".pdf"] = render.stamp_id(doc.pdf, base_id, title)
+        return [Part(base_id, render.tablet_title(title, base_id), files, metadata=doc.metadata)]
 
 
 CLASSES: dict[str, type[Source]] = {

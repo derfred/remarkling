@@ -1,107 +1,99 @@
-"""In-memory transport and interpreter for pipeline tests."""
+"""A fake reMarkable cloud, and a tablet syncing with it."""
 
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import replace
 from uuid import uuid4
 
-from inkbridge.core.cloud import CloudError, RemoteDoc, pdf_content
-from inkbridge.core.rmdoc import RmDoc
+import httpx
+
+from inkbridge.core.cloud import CloudTransport, Index, sha256
 
 
-class MemoryTransport:
-    def __init__(self):
-        self.docs: dict[str, tuple[RemoteDoc, RmDoc]] = {}
-        self.moves = 0
-        self.uploads = 0
-        self.fail_upload_at: int | None = None  # the nth upload_document raises, as a cloud error would
+class FakeCloud:
+    """Just enough of the sync15 API: blobs, a generation-checked root, token endpoints."""
 
-    async def aclose(self):
-        pass
+    def __init__(self, schema="4"):
+        self.blobs: dict[str, bytes] = {}
+        self.generation = 1
+        empty = Index(schema, []).serialize(".")
+        self.root = sha256(empty) if schema == "4" else Index(schema, []).hash(empty)
+        self.blobs[self.root] = empty
+        self.user_token_calls = 0
+        self.conflict_next = False
 
-    async def ensure_folder(self, name):
-        return name
-
-    def _state(self, uuid):
-        r, doc = self.docs[uuid]
-        prefix = uuid + "/"
-        pages = {n[len(prefix):-3]: hashlib.sha256(b).hexdigest()
-                 for n, b in doc.files.items() if n.startswith(prefix) and n.endswith(".rm")}
-        return replace(r, pages=pages, location=f"/{r.parent}" if r.parent else "/")
-
-    async def list_folder(self, name):
-        return [self._state(u) for u, (r, _) in self.docs.items() if r.parent == name]
-
-    async def inspect(self, uuids):
-        return {u: self._state(u) for u in uuids if u in self.docs and self.docs[u][0].parent != "trash"}
-
-    async def trash(self, uuid):
-        if uuid not in self.docs or self.docs[uuid][0].parent == "trash":
-            raise FileNotFoundError(uuid)
-        r, doc = self.docs[uuid]
-        self.docs[uuid] = (replace(r, parent="trash", version=r.version + "t"), doc)
-
-    async def upload_document(self, files, visible_name, folder, metadata=None):
-        u = str(uuid4())
-        self.uploads += 1
-        if self.fail_upload_at == self.uploads:
-            raise CloudError("PUT root: 503")
-        named = {u + n: b for n, b in files.items() if not n.endswith((".local", ".metadata"))}
-        content = json.loads(named.get(f"{u}.content", b"{}"))
-        if f"{u}.pdf" in named and not content.get("cPages"):
-            # What the tablet adds once it has the document: a page ID for the PDF's page.
-            content["cPages"] = {"pages": [{"id": str(uuid4()), "redir": {"value": 0}}]}
-            named[f"{u}.content"] = json.dumps(content).encode()
-        named[f"{u}.metadata"] = json.dumps({**(metadata or {}), "visibleName": visible_name}).encode()
-        self.docs[u] = (RemoteDoc(u, visible_name, folder, version="v1"), RmDoc(u, named))
-        return u
-
-    async def upload_pdf(self, pdf, visible_name, folder):
-        return await self.upload_document({".pdf": pdf, ".content": json.dumps(pdf_content(1)).encode()},
-                                          visible_name, folder)
-
-    async def download(self, remote):
-        if remote.uuid not in self.docs:
-            raise FileNotFoundError(remote.uuid)
-        return self.docs[remote.uuid][1]
-
-    async def download_file(self, doc_uuid, name):
-        try:
-            return self.docs[doc_uuid][1].files[name]
-        except KeyError:
-            raise FileNotFoundError(name) from None
-
-    async def move(self, remote, folder):
-        r, doc = self.docs[remote.uuid]
-        self.moves += 1
-        self.docs[remote.uuid] = (RemoteDoc(r.uuid, r.name, folder, version=f"v{self.moves + 1}"), doc)
-
-    # test helpers
-    def annotate(self, uuid, rm_bytes, move_to="Outbox"):
-        """Ink the first page; move_to=None leaves the doc where it is."""
-        r, doc = self.docs[uuid]
-        page = doc.page_ids()[0]
-        doc.files[f"{uuid}/{page}.rm"] = rm_bytes
-        self.docs[uuid] = (RemoteDoc(r.uuid, r.name, move_to or r.parent, version=r.version + "a"), doc)
-
-    def open(self, uuid):
-        """What opening a doc does: a new version (metadata), the same ink."""
-        r, doc = self.docs[uuid]
-        self.docs[uuid] = (replace(r, version=r.version + "o"), doc)
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/user/new"):
+            self.user_token_calls += 1
+            return httpx.Response(200, text=f"user-{self.user_token_calls}")
+        assert request.headers["authorization"].startswith("Bearer user-")
+        if path == "/sync/v4/root":
+            return httpx.Response(200, json={"hash": self.root, "generation": self.generation, "schemaVersion": 4})
+        if path == "/sync/v3/root":
+            body = json.loads(request.content)
+            if self.conflict_next or body["generation"] != self.generation:
+                self.conflict_next = False
+                return httpx.Response(412)
+            self.root = body["hash"]
+            self.generation += 1
+            return httpx.Response(200, json={"generation": self.generation})
+        if path.startswith("/sync/v3/files/"):
+            h = path.rsplit("/", 1)[1]
+            if request.method == "PUT":
+                assert request.headers["x-goog-hash"].startswith("crc32c=")
+                self.blobs[h] = request.content
+                return httpx.Response(200)
+            if not request.headers.get("rm-filename"):
+                return httpx.Response(400, text="missing rm-filename")  # the real cloud rejects these too
+            return httpx.Response(200, content=self.blobs[h]) if h in self.blobs else httpx.Response(404)
+        return httpx.Response(404)
 
 
-class FakeInterpreter:
-    def __init__(self):
-        self.calls = 0
+def transport(fake: FakeCloud, store=None) -> CloudTransport:
+    client = httpx.AsyncClient(transport=httpx.MockTransport(fake.handler))
+    t = CloudTransport("device", "https://auth.test", "https://sync.test", client=client, cache=store)
+    t.retry_delays = ()
+    return t
 
-    async def interpret(self, result, original_pdf, title):
-        self.calls += 1
-        return {
-            "highlights": result.highlights,
-            "marks": [{"kind": "comment", "anchor_text": "blast radius", "note": "define",
-                       "instruction": "Explain blast radius", "confidence": 0.8}],
-            "free_notes": [],
-            "summary": f"Feedback on {title}.",
-        }
+
+class Tablet:
+    """The user's side: another client of the same cloud."""
+
+    def __init__(self, fake: FakeCloud):
+        self.t = transport(fake)
+
+    async def content(self, u: str) -> dict:
+        return json.loads(await self.t.download_file(u, f"{u}.content"))
+
+    async def edit(self, u: str, files: dict[str, bytes] | None = None, content: dict | None = None, **meta) -> None:
+        """Files are named relative to the document: "/<page>.rm"."""
+        out = {u + n: b for n, b in (files or {}).items()}
+        if content is not None:
+            out[f"{u}.content"] = json.dumps(content).encode()
+
+        async def change(index, old):
+            return meta, out
+
+        await self.t.edit(u, change)
+
+    async def open(self, u: str, page: int = 0) -> list[str]:
+        """Open a document: the first time, the tablet gives its pages IDs. Returns them."""
+        content = await self.content(u)
+        if not (content.get("cPages") or content.get("pages")):
+            pages = [{"id": str(uuid4()), "idx": {"timestamp": "1:2", "value": "b" + chr(97 + i)},
+                      "redir": {"timestamp": "1:2", "value": i}} for i in range(content["pageCount"])]
+            content["cPages"] = {"pages": pages, "original": {"timestamp": "1:1", "value": len(pages)}}
+        ids = [p["id"] for p in content["cPages"]["pages"]] if content.get("cPages") else content["pages"]
+        await self.edit(u, content=content, lastOpened="1795947057000", lastOpenedPage=page)
+        return ids
+
+    async def ink(self, u: str, rm: bytes, page: int = 0) -> str:
+        """Write on a page (0-based); returns its ID."""
+        ids = await self.open(u, page)
+        await self.edit(u, {f"/{ids[page]}.rm": rm})
+        return ids[page]
+
+    async def upload(self, doc, name: str, folder: str = "/", **meta) -> str:
+        """An RmDoc made on the tablet."""
+        return await self.t.upload_document({n[len(doc.uuid):]: b for n, b in doc.files.items()}, name, folder)

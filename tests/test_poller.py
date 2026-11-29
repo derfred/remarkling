@@ -35,17 +35,24 @@ class CountingBridge:
     def __init__(self, transport):
         self.transport = transport
         self.polls = 0
+        self.indexed = 0
+        self.feed = SimpleNamespace(observe=self.observe)
+        self.text_index = SimpleNamespace(step=self.step)
 
-    async def poll(self):
+    async def observe(self):
         self.polls += 1
-        return SimpleNamespace(pulled=[], failed=[])
+        return []
+
+    async def step(self):
+        self.indexed += 1
+        return self.indexed % 2 == 1
 
     def prune(self):
         return 0
 
 
 def settings(interval=60.0, fallback=60.0):
-    return SimpleNamespace(outbox_folder="Outbox", poll_interval_s=interval, poll_fallback_s=fallback)
+    return SimpleNamespace(poll_interval_s=interval, poll_fallback_s=fallback, text_index=True)
 
 
 async def wait_until(cond, timeout=2.0):

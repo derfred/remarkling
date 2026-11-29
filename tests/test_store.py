@@ -1,10 +1,11 @@
 """Both Store backends against the same expectations. Postgres runs when TEST_DATABASE_URL is set
-(it drops and recreates the `docs`, `cache`, `uploads` and `schema_version` tables there, so point it at a throwaway database)."""
+(it drops and recreates the `public` schema there, so point it at a throwaway database)."""
 
 import os
 
 import pytest
 
+from conftest import empty_postgres
 from inkbridge.config import Settings
 from inkbridge.core.store import MIGRATIONS, Doc, PostgresStore, SQLiteStore, migrate, open_store, sqlite_path
 
@@ -18,11 +19,7 @@ def store(request):
     else:
         if not PG_URL:
             pytest.skip("TEST_DATABASE_URL not set")
-        import psycopg
-
-        with psycopg.connect(PG_URL, autocommit=True) as conn:
-            conn.execute("DROP TABLE IF EXISTS docs, cache, uploads, schema_version")
-        s = PostgresStore(PG_URL)
+        s = empty_postgres(PG_URL)
     yield s
     s.close()
 
@@ -32,37 +29,107 @@ def test_round_trip_and_upsert(store):
     store.upsert(doc)
     assert store.get("rm-aaaaaa") == doc  # float timestamps keep full precision
 
-    doc.status, doc.rm_uuid, doc.pulled_at = "pulled", "uuid-1", 1_700_000_100.5
+    doc.status, doc.rm_uuid = "pushed", "uuid-1"
     store.upsert(doc)
-    assert store.get("rm-aaaaaa").status == "pulled"
-    assert store.by_rm_uuid("uuid-1").doc_id == "rm-aaaaaa"
+    assert store.by_rm_uuid("uuid-1").doc_id == "rm-aaaaaa" and store.doc_ids() == {"uuid-1": "rm-aaaaaa"}
     assert store.get("missing") is None
+    store.update("rm-aaaaaa", title="New")
+    assert store.get("rm-aaaaaa").title == "New" and store.get("rm-aaaaaa").rm_uuid == "uuid-1"
+    with pytest.raises(ValueError):
+        store.update("rm-aaaaaa", nope=1)
 
 
-def test_queries(store):
-    store.upsert(Doc("rm-bbbbbb.2", "rm-bbbbbb", "B2", "html", pushed_at=10, dir="/d/2"))
-    store.upsert(Doc("rm-bbbbbb.1", "rm-bbbbbb", "B1", "html", pushed_at=10, pulled_at=50, dir="/d/1"))
-    store.upsert(Doc("rm-cccccc", "rm-cccccc", "C", "pdf", pushed_at=10, pulled_at=60))
-
+def test_parts(store):
+    store.upsert(Doc("rm-bbbbbb.2", "rm-bbbbbb", "B2", "html"))
+    store.upsert(Doc("rm-bbbbbb.1", "rm-bbbbbb", "B1", "html"))
     assert [d.doc_id for d in store.parts("rm-bbbbbb")] == ["rm-bbbbbb.1", "rm-bbbbbb.2"]
-    assert [d.doc_id for d in store.returned()] == ["rm-cccccc", "rm-bbbbbb.1"]
-    assert [d.doc_id for d in store.returned(since=55)] == ["rm-cccccc"]
-    assert [d.doc_id for d in store.returned(limit=1)] == ["rm-cccccc"]
-    assert {d.doc_id for d in store.older_than(20)} == {"rm-bbbbbb.2"}
-    assert store.mint_id() not in {"rm-bbbbbb", "rm-cccccc"}
+    store.delete("rm-bbbbbb.1")
+    assert store.get("rm-bbbbbb.1") is None
+    assert store.mint_id() != "rm-bbbbbb"
 
 
-def test_failed_and_interpret_queries(store):
-    store.upsert(Doc("rm-dddddd", "rm-dddddd", "D", "pdf", pulled_at=50, dir="/d", interpret_status="done"))
-    store.upsert(Doc("rm-eeeeee", "rm-eeeeee", "E", "pdf", status="failed", failed_at=70, error="boom", attempts=2))
-    store.upsert(Doc("rm-ffffff", "rm-ffffff", "F", "pdf", pulled_at=60, dir="/f", interpret_status="pending"))
-    store.upsert(Doc("rm-gggggg", "rm-gggggg", "G", "pdf", pulled_at=40, interpret_status="pending"))  # pruned
+def event(uuid="u", kind="ink", own=False, **data):
+    return {"rm_uuid": uuid, "kind": kind, "own": own, "data": data}
 
-    assert [d.doc_id for d in store.returned()] == ["rm-eeeeee", "rm-ffffff", "rm-dddddd", "rm-gggggg"]
-    assert store.get("rm-eeeeee").attempts == 2
-    assert [d.doc_id for d in store.interpret_due()] == ["rm-ffffff"]
-    store.delete("rm-ffffff")
-    assert store.get("rm-ffffff") is None
+
+def test_feed_advances_once_per_root(store):
+    assert store.feed_root() is None and store.feed_seq() == 0 and store.events_floor() == 0
+    assert store.feed_advance(None, "r1", {"u": {"a": 1}}, (), (), 1.0)
+    assert not store.feed_advance(None, "r1", {}, (), (), 1.0)  # a second starter
+    assert store.feed_advance("r1", "r2", {"u": {"a": 2}, "v": {}}, (), [event(x=1), event("v", "created", True)], 2.0)
+    assert not store.feed_advance("r1", "r2b", {"u": {"a": 9}}, (), [event()], 2.0)  # a second observer
+    assert store.feed_states() == {"u": {"a": 2}, "v": {}} and store.feed_root() == "r2"
+    assert [(e["seq"], e["rm_uuid"], e["own"], e["data"]) for e in store.events_after(0)] == [
+        (1, "u", False, {"x": 1}), (2, "v", True, {})]
+    assert store.feed_advance("r2", "r3", {}, ["v"], [event("v", "removed"), event()], 3.0)
+    assert [e["seq"] for e in store.events_after(1)] == [2, 3, 4] and store.feed_seq() == 4
+    assert [e["seq"] for e in store.events_before("u", "ink", 4)] == [4, 1]
+    assert set(store.feed_states()) == {"u"}
+
+    assert store.prune(2.5) == 2 and store.events_floor() == 2
+    store.prune(9.0)
+    assert store.events_after(0) == [] and store.feed_seq() == 4 and store.events_floor() == 4
+    assert store.feed_advance("r3", "r4", {}, (), [event()], 10.0)
+    assert [e["seq"] for e in store.events_after(4)] == [5]  # cursors never go back
+
+
+def test_a_failed_feed_step_leaves_nothing(store):
+    store.feed_advance(None, "r1", {}, (), (), 1.0)
+    with pytest.raises(TypeError):
+        store.feed_advance("r1", "r2", {"u": {}}, (), [event(), event(bad=object())], 2.0)
+    assert store.feed_root() == "r1" and store.feed_states() == {} and store.events_after(0) == []
+
+
+def test_own_writes_and_ink(store):
+    store.own_write("h1")
+    store.own_write("h1")
+    assert store.own_writes(["h1", "h2"]) == {"h1"} and store.own_writes([]) == set()
+    store.ink_version_put("u", "v1", {"p": "h"})
+    store.ink_version_put("u", "v1", {"p": "h"})
+    assert store.ink_version_get("u", "v1") == {"p": "h"} and store.ink_version_get("w", "v1") is None
+    store.page_items_put("h", {"strokes": ["1:2"], "highlights": []})
+    store.page_items_put("old", {"strokes": [], "highlights": []})
+    assert store.page_items_get("h")["strokes"] == ["1:2"] and store.page_items_get("x") is None
+    import time
+    later = time.time() + 1
+    store.ink_version_put("u", "v1", {"p": "h"})
+    store._execute("UPDATE ink_versions SET at = ?", (later + 1,))
+    store.prune(later)
+    assert store.page_items_get("h") and store.page_items_get("old") is None  # a kept version still names h
+
+
+def test_transcripts_and_info(store):
+    store.transcript_put("u", "p1", "text", "h1", "caf\x00é \ud800", {"n": [1]}, "claude")
+    store.transcript_put("u", "p1", "text", "h1", "second", None, None)
+    store.transcript_put("u", "p2", "todo", "h2", "x")
+    assert [t["text"] for t in store.transcripts("u", "p1")] == ["second"]
+    assert len(store.transcripts("u")) == 2 and len(store.transcripts("u", kind="todo")) == 1
+    assert store.transcript_delete("u", "p2", "todo") == 1
+
+    assert store.info_get("u") == {"context": None, "replaces": None, "areas": None}
+    store.info_set("u", context={"a": 1})
+    store.info_set("u", replaces="v", areas=[{"name": "F1"}])
+    assert store.info_get("u") == {"context": {"a": 1}, "replaces": "v", "areas": [{"name": "F1"}]}
+    assert store.infos()["u"]["replaces"] == "v"
+
+
+def test_text_index(store):
+    store.text_put("u", "print", "h1", [("print", "0", "The Blast radius\x00 is 50% small"), ("print", "1", "  ")])
+    store.text_put("u", "marks", "{}", [("typed", "p1", "typed note"), ("highlight", "p1", "a_b")])
+    found = lambda terms, kinds=("print", "typed", "highlight"): {(r["kind"], r["page"]) for r in store.text_search(terms, kinds)}  # noqa: E731
+    assert found(["blast", "SMALL"]) == {("print", "0")} and found(["blast", "nope"]) == set()
+    assert found(["50%"]) == {("print", "0")} and found(["5%small"]) == set()  # no wildcards
+    assert found(["a_b"]) == {("highlight", "p1")} and found(["axb"]) == set()
+    assert found([], ["highlight"]) == {("highlight", "p1")}
+    store.transcript_put("u", "p9", "text", "h", "handwritten blast")
+    assert found(["blast"], ["transcript"]) == {("transcript", "p9")}
+    store.text_put("u", "marks", "{2}", [("typed", "p2", "new")], pages=["p2"])
+    assert found(["typed"]) == {("typed", "p1")} and found(["new"]) == {("typed", "p2")}
+    store.text_put("u", "marks", "{3}", [], pages=["p1"])
+    assert found(["typed"]) == set() and store.text_sources() == {("u", "print"): "h1", ("u", "marks"): "{3}"}
+    assert store.text_rows("u", "print") == {"0": "The Blast radius is 50% small"}
+    store.text_delete("u")
+    assert found(["blast"]) == set() and store.text_sources() == {}
 
 
 def test_sqlite_adds_columns_to_an_old_table(tmp_path):
@@ -77,11 +144,11 @@ def test_sqlite_adds_columns_to_an_old_table(tmp_path):
                      "VALUES ('rm-old000', 'rm-old000', 'Old', 'pdf', 'pulled')")
     store = SQLiteStore(path)
     old = store.get("rm-old000")
-    assert old.attempts == 0 and old.interpret_status is None
-    old.error = "x"
+    assert old.title == "Old" and old.feedback is None
+    old.source_ref = "x"
     store.upsert(old)
     store.close()
-    assert SQLiteStore(path).get("rm-old000").error == "x"  # reopening does not migrate twice
+    assert SQLiteStore(path).get("rm-old000").source_ref == "x"  # reopening does not migrate twice
 
 
 def test_schema_version_is_recorded(store):
@@ -176,20 +243,6 @@ def test_sqlite_path(url, path):
 def test_sqlite_path_rejects(url):
     with pytest.raises(ValueError):
         open_store(Settings(database_url=url))
-
-
-def test_update_and_tracked(store):
-    store.upsert(Doc("rm-aaaaaa", "rm-aaaaaa", "A", "pdf", rm_uuid="u-a", pushed_at=1.0))
-    store.upsert(Doc("rm-bbbbbb", "rm-bbbbbb", "B", "pdf", rm_uuid="u-b", pushed_at=2.0))
-    store.upsert(Doc("rm-cccccc", "rm-cccccc", "C", "pdf", pushed_at=3.0))  # never uploaded
-    store.update("rm-aaaaaa", ink_seen={"p1": "h1"}, ink_changed_at=5.0, location="/Inbox")
-    a = store.get("rm-aaaaaa")
-    assert a.ink_seen == {"p1": "h1"} and a.ink_pulled is None and a.location == "/Inbox" and a.title == "A"
-    assert [d.doc_id for d in store.recent()] == ["rm-aaaaaa", "rm-bbbbbb"]
-    store.update("rm-bbbbbb", removed_at=6.0)
-    assert [d.doc_id for d in store.tracked()] == ["rm-aaaaaa"]
-    with pytest.raises(ValueError):
-        store.update("rm-aaaaaa", nope=1)
 
 
 def test_upload_grants(store):

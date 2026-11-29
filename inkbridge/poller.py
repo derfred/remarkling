@@ -1,9 +1,10 @@
-"""Background loop: run poll() when the reMarkable cloud says something synced.
+"""Background loop: record what changed when the reMarkable cloud says something synced, and keep
+the text index up to date.
 
 The cloud's notifications websocket wakes the loop: every sync (the tablet's, or a root swap by any
 other client) sends one message. A slow timer (POLL_FALLBACK_S) covers lost messages. Without a
 websocket (RM_NOTIFICATIONS_URL=off, or while reconnecting) it polls every
-POLL_INTERVAL_S instead. Old files are pruned once a day.
+POLL_INTERVAL_S instead. Old events are pruned once a day.
 """
 
 from __future__ import annotations
@@ -19,10 +20,12 @@ from .core.pipeline import InkBridge, get_bridge
 
 log = logging.getLogger("inkbridge.poller")
 
-# One sync can send several messages, and our own move to Archive sends one too; wait for them to settle.
+# One sync can send several messages; wait for them to settle.
 DEBOUNCE_S = 2.0
 MIN_BACKOFF_S = 1.0
 MAX_BACKOFF_S = 300.0
+# Between documents the text index reads, to leave room for everything else.
+INDEX_PAUSE_S = 0.2
 # A connection that stayed up this long resets the reconnect backoff.
 STABLE_S = 60.0
 
@@ -64,16 +67,17 @@ class Listener:
 
 async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNCE_S) -> None:
     wake = asyncio.Event()
-    wake.set()  # poll once on start
+    wake.set()  # observe once on start
     transport = bridge.transport
     listener = Listener(transport, wake) if transport.notifications_enabled else None
-    task = asyncio.create_task(listener.run()) if listener else None
+    tasks = [asyncio.create_task(listener.run())] if listener else []
+    index_due = asyncio.Event()
+    if settings.text_index:
+        tasks.append(asyncio.create_task(run_index(bridge, index_due)))
     if listener:
-        log.info("poller started", extra={"mode": "notifications", "outbox": settings.outbox_folder,
-                                          "poll_every_s": settings.poll_fallback_s})
+        log.info("poller started", extra={"mode": "notifications", "poll_every_s": settings.poll_fallback_s})
     else:
-        log.info("poller started", extra={"mode": "polling", "outbox": settings.outbox_folder,
-                                          "poll_every_s": settings.poll_interval_s})
+        log.info("poller started", extra={"mode": "polling", "poll_every_s": settings.poll_interval_s})
     last_prune = 0.0
     try:
         while True:
@@ -89,33 +93,41 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
             try:
                 started = time.monotonic()
                 fetches = getattr(transport, "blob_fetches", 0)
-                result = await bridge.poll()
+                events = await bridge.feed.observe()
                 log.info("poll finished", extra={
                     "trigger": trigger,
-                    "pulled": len(result.pulled),
-                    "new_ink": len(result.changed),
-                    "failed": len(result.failed),
+                    "events": len(events),
+                    "new_ink": sum(e["kind"] == "ink" for e in events),
                     "blob_fetches": getattr(transport, "blob_fetches", 0) - fetches,
                     "duration_s": round(time.monotonic() - started, 3),
                 })
-                for d in result.pulled:
-                    log.info("doc pulled", extra={"doc_id": d.doc_id, "title": d.title, "interpretation": d.interpretation})
-                for c in result.changed:
-                    log.info("new ink", extra={"doc_id": c.doc_id, "title": c.title, "location": c.location,
-                                               "changed_pages": c.changed_pages})
-                for f in result.failed:
-                    log.warning("doc failed", extra={"doc_id": f.doc_id, "title": f.title, "stage": f.stage,
-                                                  "attempts": f.attempts, "error": f.error})
+                index_due.set()
                 if time.time() - last_prune > 86400:
-                    log.info("old docs pruned", extra={"count": bridge.prune()})
+                    log.info("old events pruned", extra={"count": bridge.prune()})
                     last_prune = time.time()
             except Exception:
                 log.exception("poll failed")
     finally:
-        if task:
+        for task in tasks:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+
+
+async def run_index(bridge: InkBridge, due: asyncio.Event) -> None:
+    """Bring the text index up to date after each poll, a document at a time."""
+    while True:
+        await due.wait()
+        due.clear()
+        count = 0
+        try:
+            while await bridge.text_index.step():
+                count += 1
+                await asyncio.sleep(INDEX_PAUSE_S)
+        except Exception:
+            log.exception("text indexing stopped until the next poll")
+        if count:
+            log.info("text indexed", extra={"documents": count})
 
 
 async def run_forever() -> None:

@@ -1,96 +1,79 @@
-"""MCP server (Streamable HTTP) exposing Ink Bridge to Claude conversations."""
+"""MCP server (Streamable HTTP): a thin layer over InkBridge for agents that call tools.
+
+Agents with a shell are better served by the HTTP API (routes.py, guide.md), which the instructions
+point them to: files and images then skip their context, and they can wait for changes.
+"""
 
 from __future__ import annotations
 
 import base64
+import binascii
+import functools
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
+from typing import Any, Literal
 
+import httpx
 from mcp.server.mcpserver import Context, Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from .config import get_settings
-from .core.pipeline import NotOnTablet, get_bridge
-from .core.sources import Options
+from .core.cloud import CloudError
+from .core.library import BadRequest, Conflict, NotFound, parse_time
+from .core.pipeline import Target, get_bridge
+from .core.reading import REGION_MAX, parse_pages
+from .core.renderer import PageNotFound
+from .core.sources import Options, PushError
 from .uploads import get_uploads
 
-MAX_IMAGES = 10
+MAX_IMAGES = 8
+MAX_WAIT_S = 50.0  # clients time tool calls out
 
 mcp = MCPServer(
     name="Ink Bridge",
     instructions=(
-        "Ink Bridge puts documents on the user's reMarkable tablet and brings back their handwriting.\n\n"
-        "Send sources, not PDFs: the server renders markdown and HTML to tall scrolling pages, the "
-        "layout the tablet works best with. Send a PDF only when nothing else exists (a paper, a scan, "
-        "a file the user gave you).\n\n"
-        "Sending (keep the doc_id it returns):\n"
-        "- Content in your context: push_document(markdown=... or html=...).\n"
-        "- A file on disk, with a shell: create_upload(kind) and run its curl command. This is the way "
-        "that saves your context, as the bytes never pass through it; for anything over ~50 KB, write "
-        "it to a file first and send it this way.\n"
-        "- An .rmdoc export: create_upload(kind=\"rmdoc\").\n\n"
-        "Getting ink back: when the user says they are done, pull_document(doc_id). If a pull fails, "
-        "tell the user the error; don't retry."
+        "Ink Bridge is the user's reMarkable tablet: find and read any document on it, put documents "
+        "there, read what they write by hand, and follow what changes. Handwriting comes as images: "
+        "read it yourself.\n\n"
+        "With a shell that reaches this server, prefer its HTTP API: GET <base>/api/guide (search gives "
+        "the base as \"http\"). Files and images then skip your context, and a background curl on "
+        "/api/changes can wait for the user to write.\n\n"
+        "Documents go by uuid, rm-xxxxxx ID, path (/Work/Notes) or unique name. Send sources (markdown, "
+        "html), not PDFs: they render to tall scrolling pages, the layout the tablet works best with. "
+        "Files on disk go through create_upload.\n\n"
+        "To get ink back: read(doc, what=\"ink\"); keep its \"version\" and pass it as since next time for "
+        "only what is new. Never replace pages the user has written on: push a new version (replaces) or "
+        "add pages (append_to). Store what you read of handwriting with transcribe. If a call "
+        "fails, tell the user the error."
     ),
 )
 
-
-def _annotations(doc_id: str, lead: list | None = None) -> list:
-    views, images = get_bridge().get_annotations(doc_id)
-    if not views:
-        return [f"No document {doc_id}. Check the ID with list_documents or list_returned."]
-    body = views[0] if len(views) == 1 else {"parts": views}
-    out: list = [*(lead or []), json.dumps(body, indent=2, ensure_ascii=False)]
-    if not images:
-        out.append(f"No pulled annotations for {doc_id} yet. Call pull_document once the user has annotated it.")
-    out += [Image(path=p) for p in images[:MAX_IMAGES]]
-    if len(images) > MAX_IMAGES:
-        out.append(f"{len(images) - MAX_IMAGES} more strips not shown.")
-    return out
+READ = ToolAnnotations(readOnlyHint=True)
+WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False)
 
 
-def _since(value: str | None) -> float | None:
-    if not value:
-        return None
-    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+def tool(annotations: ToolAnnotations):
+    """Register a tool whose caller mistakes and cloud failures come back as tool errors."""
+    def register(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kw):
+            try:
+                return await fn(*args, **kw)
+            except (BadRequest, Conflict, NotFound, PushError, PageNotFound, FileNotFoundError) as e:
+                raise ToolError(str(e)) from e
+            except (CloudError, httpx.TransportError) as e:
+                raise ToolError(f"reMarkable cloud: {e}") from e
+
+        mcp.tool(annotations=annotations)(run)
+        return fn
+
+    return register
 
 
-@mcp.tool()
-async def push_document(
-    title: str | None = None,
-    html: str | None = None,
-    markdown: str | None = None,
-    pdf_base64: str | None = None,
-    url: str | None = None,
-    ready_selector: str | None = None,
-    layout: str = "pages",
-) -> dict:
-    """Put content in /Inbox on the tablet. Returns {doc_id, title, tablet_paths, layout}; keep doc_id.
-
-    Exactly one of markdown, html, url (a public page) or pdf_base64 (small PDFs only; files go
-    through create_upload). title is optional: the content's own is used.
-
-    Rendered content is one tall page, continuing on more pages of the same doc past ~5 m. In HTML,
-    break-before: page starts a new page, data-break="prefer" marks a good place to continue, and
-    break-inside: avoid keeps a block together. ready_selector waits for a CSS selector before
-    rendering (JS charts, Mermaid).
-
-    layout (PDFs): "tall" joins the pages of one flowing text that an export or print cut up; not
-    for slides, scans or forms. The result's layout says what was done.
-    """
-    result = await get_bridge().push_document(
-        title,
-        html=html,
-        markdown=markdown,
-        pdf=base64.b64decode(pdf_base64) if pdf_base64 else None,
-        url=url,
-        options=Options(ready_selector=ready_selector, layout=layout),
-        source_kind="artifact" if html else None,
-    )
-    return asdict(result)
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _first(value: str | None) -> str:
@@ -116,32 +99,148 @@ def request_base_url(request) -> str:
     return f"{proto}://{host}{prefix}"
 
 
-@mcp.tool()
-async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf",
+def _request(ctx: Context):
+    try:
+        return ctx.request_context.request
+    except ValueError:  # called outside an HTTP request
+        return None
+
+
+@tool(READ)
+async def search(ctx: Context, query: str = "", within: list[str] | None = None, folder: str | None = None,
+                 tag: str | None = None, type: str | None = None, modified_since: str | None = None,
+                 opened_since: str | None = None, trashed: bool = False,
+                 sort: Literal["modified", "opened", "name"] = "modified", limit: int = 20, offset: int = 0) -> dict:
+    """Find documents by name, tag, folder or content; without query, list them. Every word must be
+    in the name, or on one page. sort="opened", limit=1 is what the user is looking at (last_page).
+
+    within: some of name, print, typed, highlight, transcript (default all); alone, e.g.
+    ["highlight"], it finds every document that has some. Handwriting is found only where it was
+    transcribed. folder includes its subfolders. type: notebook, pdf, epub or folder. since: ISO dates."""
+    out = await get_bridge().search(
+        query, within=within, folder=folder, tag=tag, kind=type,
+        modified_since=parse_time(modified_since, "modified_since"),
+        opened_since=parse_time(opened_since, "opened_since"), trashed=trashed, sort=sort,
+        limit=max(1, min(limit, 200)), offset=max(0, offset))
+    base = request_base_url(_request(ctx))
+    return {**out, "http": f"{base}/api"} if base else out
+
+
+@tool(READ)
+async def read(doc: str, what: Literal["info", "text", "ink", "pages"] = "info", pages: str | None = None,
+               since: str | None = None, skip: int = 0) -> list:
+    """Read a document.
+
+    info: pages, ink version, tags, context, versions, transcripts' state.
+    text: per page the printed and typed text, highlighted passages and transcripts.
+    ink: what was written, as JSON regions (where, the printed text beside it, named answer areas) and an
+    image of each. since: an ink version, for only what was added after it (older ink is drawn pale).
+    pages: images of whole pages, ink included; needs pages.
+
+    pages: "1,3,5-8". At most 8 images come at a time: skip that many to go on."""
+    bridge = get_bridge()
+    if what == "info":
+        return [_json(await bridge.info(doc))]
+    node = await bridge.library.get(doc)
+    if what == "text":
+        return [_json(await bridge.reader.text(node, pages))]
+    if what == "ink":
+        found = await bridge.reader.ink(node, since, pages)
+        which, images, total = await bridge.reader.strips(node, found, MAX_IMAGES, max(0, skip))
+        out: list[Any] = [_json(found), *_labelled([f"page {w['page']}, {w['rect']}" for w in which], images)]
+        shown = max(0, skip) + len(images)
+        if shown < total:
+            out.append(f"{total - shown} more regions: call again with skip={shown}.")
+        return out
+    return await _pages(node, pages, since, max(0, skip))
+
+
+async def _pages(node, pages: str | None, since: str | None, skip: int) -> list:
+    numbers = parse_pages(pages)
+    if numbers is None:
+        raise BadRequest('say which pages, e.g. pages="1-3"')
+    reader = get_bridge().reader
+    # Tall pages come in bands, each of a readable size.
+    bands: list[tuple[int, float, float]] = []
+    for n in numbers:
+        renderer, number = await reader.page_renderer(node, n)
+        height, top = renderer.pages[number - 1].height, 0.0
+        while top < height and len(bands) < skip + MAX_IMAGES + 1:
+            bottom = height if height - top < REGION_MAX * 1.4 else top + REGION_MAX
+            bands.append((n, top, bottom))
+            top = bottom
+        if len(bands) > skip + MAX_IMAGES:
+            break
+    shown = bands[skip:skip + MAX_IMAGES]
+    images = [await reader.png(node, n, top=a, bottom=b, since=since) for n, a, b in shown]
+    out = _labelled([f"page {n}, {a:.0f} to {b:.0f} pt" for n, a, b in shown], images)
+    if len(bands) > skip + MAX_IMAGES:
+        out.append(f"More to see: call again with skip={skip + MAX_IMAGES}.")
+    return out or ["No more pages."]
+
+
+def _labelled(labels: list[str], images: list[bytes]) -> list:
+    out: list[Any] = []
+    for label, data in zip(labels, images):
+        out += [label, Image(data=data, format="png")]
+    return out
+
+
+@tool(WRITE)
+async def push(title: str | None = None, markdown: str | None = None, html: str | None = None,
+               url: str | None = None, pdf_base64: str | None = None, folder: str | None = None,
+               replaces: str | None = None, context: Any = None, append_to: str | None = None,
+               ready_selector: str | None = None, layout: str = "pages") -> dict:
+    """Put a document on the tablet, in /Inbox unless folder says otherwise. Keep the doc_id, and the
+    ink_version to ask for ink since.
+
+    Exactly one of markdown, html, url (a public page) or pdf_base64 (small PDFs only; files go through
+    create_upload). Rendered content is one tall page, continuing on more pages past ~5 m. In HTML,
+    break-before: page starts a page, data-break="prefer" marks a good place to continue, and
+    data-answer="F4" on an element names an answer box: ink in it is reported under that name (HTML
+    works in markdown too). ready_selector waits for a CSS selector (JS charts, Mermaid).
+
+    replaces: the document this is a new version of (it stays). context: any JSON for whoever picks it up
+    later: where it came from, what is being asked. append_to: add it as pages at the end of that
+    document instead (a notebook takes markdown as plain text). layout="tall" joins a flowing PDF's pages."""
+    try:
+        pdf = base64.b64decode(pdf_base64, validate=True) if pdf_base64 else None
+    except (binascii.Error, ValueError):
+        raise BadRequest("pdf_base64 is not base64") from None
+    result = await get_bridge().push_document(
+        title, html=html, markdown=markdown, pdf=pdf, url=url,
+        options=Options(ready_selector=ready_selector, layout=layout),
+        target=Target(folder=folder or None, replaces=replaces or None, context=context, append_to=append_to or None))
+    return asdict(result)
+
+
+@tool(WRITE)
+async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf", folder: str | None = None,
+                        replaces: str | None = None, context: Any = None, append_to: str | None = None,
                         ready_selector: str | None = None, layout: str = "pages") -> dict:
     """A one-time URL to send a file already on disk from a shell, so its bytes skip your context. Run
-    the returned command with <file> replaced by the path; it prints push_document's result.
+    the returned command with <file> replaced by the path; it prints push's result.
 
     kind: "markdown" or "html" (rendered; preferred), "pdf" (default), or "rmdoc" (a tablet export,
-    pushed as it is, ink included; ink it already has is not counted as new). title, ready_selector
-    and layout as for push_document.
+    pushed as it is, ink included). The rest as for push.
 
     Errors print {"detail": ...}: 415 wrong kind, 400 unusable file, 410 expired, so ask for a new
     URL. Anything else (timeout, 409, 502): run the same command again; a URL that already pushed
-    returns its result instead of pushing twice.
-    """
+    returns its result instead of pushing twice."""
     settings = get_settings()
-    try:
-        request = ctx.request_context.request
-    except ValueError:  # called outside an HTTP request
-        request = None
-    base = settings.public_url or request_base_url(request)
+    base = settings.public_url or request_base_url(_request(ctx))
     if not base:
-        return {"error": "No base URL for uploads: set PUBLIC_URL, or call this over HTTP."}
+        raise BadRequest("No base URL for uploads: set PUBLIC_URL, or call this over HTTP.")
+    bridge = get_bridge()
+    for ref in (replaces, append_to):  # better said now than after the upload
+        if ref:
+            await bridge.library.get(ref)
+    target = Target(folder=folder or None, replaces=replaces or None, context=context, append_to=append_to or None)
     try:
-        token, grant = get_uploads().create(title, kind, Options(ready_selector=ready_selector, layout=layout))
+        token, grant = get_uploads().create(title, kind, Options(ready_selector=ready_selector, layout=layout),
+                                            target.to_dict())
     except ValueError as e:
-        return {"error": str(e)}
+        raise BadRequest(str(e)) from e
     url = f"{base}/upload/{token}"
     return {
         "upload_url": url,
@@ -151,85 +250,45 @@ async def create_upload(ctx: Context, title: str | None = None, kind: str = "pdf
     }
 
 
-@mcp.tool()
-async def poll_now() -> dict:
-    """Pull every document the user moved to /Outbox, note new ink on tracked documents, then
-    interpret the handwriting where enabled. For a document you pushed, prefer pull_document.
-
-    Returns {pulled, failed, changed}: "changed" are tracked docs with new ink not yet pulled; a
-    failed doc carries its error and retry_at (epoch seconds).
-    """
-    return asdict(await get_bridge().poll())
-
-
-@mcp.tool()
-async def list_returned(since: str | None = None) -> list[dict]:
-    """History of pulls (Outbox and pull_document, external docs included) and failed pulls, newest
-    first, with interpretation state and feedback summary. since: ISO date or datetime. For the docs
-    on the tablet and whether they have new ink, use list_documents."""
-    return get_bridge().list_returned(_since(since))
+@tool(WRITE)
+async def update(doc: str, name: str | None = None, folder: str | None = None, tags: list[str] | None = None,
+                 pinned: bool | None = None, restore: bool = False, replaces: str | None = None,
+                 context: Any = None) -> dict:
+    """Rename, move (folder; missing ones are created), tag (the whole list), pin or restore a document
+    or folder, or set a document's context (any JSON, replacing what is there) and the document it
+    replaces. Returns its info."""
+    info = {k: v for k, v in (("replaces", replaces), ("context", context)) if v is not None}
+    return await get_bridge().update(doc, name=name, folder=folder, tags=tags, pinned=pinned,
+                                     trashed=False if restore else None, **info)
 
 
-@mcp.tool()
-async def get_annotations(doc_id: str) -> list:
-    """State and feedback JSON for a document plus its annotated page strips, as last pulled.
+@tool(WRITE)
+async def transcribe(doc: str, page: int, text: str = "", ink: str | None = None, kind: str = "text",
+                     data: Any = None) -> dict:
+    """Store your reading of a page's handwriting, so it can be searched and need not be read again.
 
-    Offline (for newer ink, pull_document). Strips come with the pull; marks, notes and summary once
-    "interpretation" is "done". A doc that failed to pull carries "failure".
-    """
-    return _annotations(doc_id)
-
-
-@mcp.tool()
-async def pull_document(doc_id: str, force: bool = False) -> list:
-    """Fetch a document's current annotations from the tablet, wherever it is, and return them as
-    get_annotations does: state and feedback JSON plus the annotated page strips as images.
-
-    The doc stays where it is. If its ink has not changed since the last pull, nothing is fetched
-    ("new": false); force=True pulls anyway. Interpretation into marks starts afterwards in the
-    background, so it is usually "pending" here: read the strips yourself, placing each mark by the
-    printed text it sits on or beside, and call get_annotations later for the marks.
-    """
-    bridge = get_bridge()
-    try:
-        outcomes = await bridge.pull_document(doc_id, force=force)
-    except NotOnTablet as e:
-        return [f"{e}. Annotations pulled earlier, if any, follow.", *_annotations(doc_id)]
-    except LookupError:
-        return [f"No document {doc_id}. Check the ID with list_documents."]
-    return _annotations(doc_id, [json.dumps({"pulled": [asdict(o) for o in outcomes]}, ensure_ascii=False)])
+    ink: the page's "ink" from the read it came from; new ink later marks the transcript stale. kind keeps
+    different readings of a page apart (default "text"); data takes any JSON."""
+    return await get_bridge().put_transcript(doc, page, text, ink=ink, kind=kind, data=data, author="mcp")
 
 
-@mcp.tool()
-async def document_status(doc_id: str) -> list[dict]:
-    """Where a document is on the tablet and whether it has ink not yet pulled, checked now.
-
-    Per part: location (folder), on_tablet, has_new_ink, changed_pages (page numbers whose ink
-    differs from the last pull), ink_changed_at (epoch seconds), status, interpretation.
-    """
-    return await get_bridge().document_status(doc_id)
+@tool(ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True))
+async def remove(doc: str) -> dict:
+    """Move a document or folder to the tablet's trash, where the user can still restore it. Only on
+    the user's request."""
+    return await get_bridge().trash(doc)
 
 
-@mcp.tool()
-async def list_documents(changed_only: bool = False, limit: int = 20) -> list[dict]:
-    """Documents on the tablet that Ink Bridge tracks, most recently active first, with the same
-    fields as document_status (changed_pages is a count here). changed_only: only those with ink
-    not yet pulled."""
-    return await get_bridge().list_documents(changed_only=changed_only, limit=limit)
+@tool(READ)
+async def changes(since: int | None = None, wait: float = 0, quiet: float = 0, doc: str | None = None,
+                  folder: str | None = None, kinds: list[str] | None = None, own: bool = False,
+                  limit: int = 50) -> dict:
+    """What changed on the tablet after a cursor: {events, cursor}. Without since: a cursor for "from
+    now on". Keep the cursor, and act on each event once.
 
-
-@mcp.tool()
-async def remove_document(doc_id: str) -> dict:
-    """Move a document (every part) to the tablet's trash, where the user can still restore it,
-    and stop tracking it. Pulled annotations stay available. Only on the user's request."""
-    try:
-        return {"removed": await get_bridge().remove_document(doc_id)}
-    except LookupError:
-        return {"removed": [], "error": f"No document {doc_id}"}
-
-
-@mcp.tool()
-async def list_inbox() -> list[dict]:
-    """Documents still in /Inbox on the tablet. To find a doc you pushed, use list_documents: the user
-    may have moved it."""
-    return await get_bridge().list_inbox()
+    wait: seconds to wait for something, at most 50. quiet: hold events back that long and join ink written
+    without a longer pause, so you get finished writing (use one value throughout). An ink event's "from" is
+    the since to read it with. own includes changes made through this server. kinds (default all but opened):
+    created, removed, trashed, restored, renamed, moved, ink, pages, content, tags, opened."""
+    return await get_bridge().changes(since, wait=min(wait, MAX_WAIT_S), quiet=quiet, doc=doc, folder=folder,
+                                      kinds=kinds, own=own, limit=max(1, min(limit, 500)))

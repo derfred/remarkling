@@ -7,9 +7,8 @@ from inkbridge.core import pipeline
 from inkbridge.core.explorer import CacheSnapshot
 from inkbridge.core.store import Doc, SQLiteStore
 from inkbridge.core.cloud import CACHE_PREFIX, CloudTransport
-from fakes import FakeInterpreter, MemoryTransport
+from fakes import FakeCloud, transport
 from rmfixtures import sample_pdf
-from test_cloud import FakeCloud
 
 
 @pytest.fixture
@@ -96,7 +95,7 @@ def client(filled, ui_dir, tmp_path, monkeypatch):
     store, spec, _ = filled
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     config.get_settings.cache_clear()
-    bridge = pipeline.InkBridge(config.get_settings(), store, MemoryTransport(), FakeInterpreter())
+    bridge = pipeline.InkBridge(config.get_settings(), store, transport(FakeCloud()))
     monkeypatch.setattr(pipeline, "_bridge", bridge)
     from inkbridge.api import create_app
 

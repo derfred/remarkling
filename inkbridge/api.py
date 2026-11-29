@@ -1,9 +1,9 @@
-"""HTTP entry point: FastAPI routes for iPhone Shortcuts plus the MCP endpoint at /mcp.
+"""HTTP entry point: the agent API (routes.py), the cache explorer, uploads, and the MCP endpoint at /mcp.
 
 The app does no authentication: whoever can reach it can use it. Access control belongs to the
 infrastructure in front of it (ingress auth, NetworkPolicy, a mesh), split by path:
   /mcp                       MCP realm (claude.ai connector)
-  /api/, /push, /poll         API realm (web UI, Shortcuts, REST)
+  /api/, /push                API realm (agents, scripts, web UI, Shortcuts)
   /upload/<token>             upload realm: the one-time token is the credential (see uploads.py),
                               so it must be reachable without the API realm's auth
   /docs, /redoc, /openapi.json the API's schema; no data
@@ -12,29 +12,29 @@ infrastructure in front of it (ingress auth, NetworkPolicy, a mesh), split by pa
 
 from __future__ import annotations
 
-import asyncio
-import json
-import mimetypes
-import time
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path, PurePath
-from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.staticfiles import StaticFiles
 
+from . import routes
 from .config import get_settings
-from .core.explorer import KINDS, CacheSnapshot
-from .core.pipeline import get_bridge
-from .core.renderer import PageNotFound, Renderer
 from .core import sources
-from .core.cloud import CloudError, RemoteDoc
+from .core.cloud import CloudError
+from .core.explorer import KINDS, CacheSnapshot
+from .core.library import BadRequest, Conflict, NotFound
+from .core.pipeline import Target, get_bridge
+from .core.renderer import PageNotFound
 from .mcp_server import mcp
 from .uploads import UploadError, get_uploads
+
+log = logging.getLogger(__name__)
 
 UI_DIR = Path(__file__).parent / "web"
 
@@ -47,63 +47,6 @@ class UIFiles(StaticFiles):
         immutable = PurePath(full_path).parent.name == "assets"
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if immutable else "no-cache"
         return response
-
-
-# Types browsers know but mimetypes may not; everything else is application/octet-stream.
-FILE_TYPES = {".pdf": "application/pdf", ".epub": "application/epub+zip", ".json": "application/json",
-              ".metadata": "application/json", ".content": "application/json", ".pagedata": "text/plain",
-              ".rmdoc": "application/zip", ".rm": "application/octet-stream"}  # not RealMedia
-
-
-def download_name(visible_name: str, doc_uuid: str, name: str) -> str:
-    """Name a file after its document: <uuid>.pdf -> Spec.pdf, <uuid>/<page>.rm -> Spec <page>.rm."""
-    rest = name.removeprefix(doc_uuid)
-    if rest.startswith("/"):
-        rest = " " + rest[1:].replace("/", " ")
-    base = "".join(c for c in visible_name if c not in '/\\:*?"<>|' and c >= " ").strip() or doc_uuid
-    return base + rest
-
-
-def file_response(data: bytes, filename: str, inline: bool = False, cache: str = "private, no-store") -> Response:
-    suffix = PurePath(filename).suffix.lower()
-    ctype = FILE_TYPES.get(suffix) or mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    # filename= for old clients (ASCII only), filename*= (RFC 6266) for the real name.
-    ascii_name = filename.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_")
-    disposition = (f"{'inline' if inline else 'attachment'}; filename=\"{ascii_name}\"; "
-                   f"filename*=UTF-8''{quote(filename, safe='')}")
-    return Response(data, media_type=ctype, headers={"Content-Disposition": disposition, "Cache-Control": cache})
-
-
-class RenderCache:
-    """Renderers of recently viewed documents, so a page of previews downloads the document once.
-
-    Entries live `ttl` seconds: previews may lag the tablet by that much. Full downloads bypass it.
-    """
-
-    def __init__(self, ttl: float = 120, size: int = 4):
-        self.ttl, self.size = ttl, size
-        self._items: dict[str, tuple[float, Renderer]] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
-
-    async def get(self, uuid: str, fresh: bool = False) -> Renderer:
-        lock = self._locks.setdefault(uuid, asyncio.Lock())
-        async with lock:  # concurrent previews of one document share one download
-            hit = self._items.get(uuid)
-            if hit and not fresh and hit[0] > time.monotonic():
-                return hit[1]
-            try:
-                rmdoc = await get_bridge().transport.download(RemoteDoc(uuid, "", ""))
-            except FileNotFoundError as e:
-                raise HTTPException(404, "no such document") from e
-            rm_width = get_settings().rm_page_width_units
-            renderer = await asyncio.to_thread(Renderer, rmdoc, rm_width)
-            self._items.pop(uuid, None)
-            self._items[uuid] = (time.monotonic() + self.ttl, renderer)
-            while len(self._items) > self.size:
-                oldest = next(iter(self._items))
-                del self._items[oldest]
-                self._locks.pop(oldest, None)
-            return renderer
 
 
 def _mcp_app():
@@ -119,29 +62,33 @@ def _mcp_app():
                                    stateless_http=True, host="0.0.0.0")
 
 
-def _raise_http(e: BaseException):
-    """Raise the HTTP error for a failed push (see `_http_error`), or `e` itself if it has none."""
-    err = _http_error(e) if isinstance(e, Exception) else e
-    if err is e:
-        raise e
-    raise err from e
-
-
-def _http_error(e: Exception) -> Exception:
-    """The HTTP error for a failed push, the same for every route and kind: 415 for a file that is
-    not the kind it was sent as, 400 for one that is but cannot be used, 413 for one too large,
-    502 when the reMarkable cloud failed (worth a retry). Anything else stays a 500."""
-    if isinstance(e, HTTPException):
-        return e
+def _error(e: Exception) -> tuple[int, str] | None:
+    """The status and detail an error gets, the same on every route: 400 for a request that cannot be
+    used, 404 for something that is not there, 409 for one at odds with what is, 413 and 415 for
+    files, 502 when the reMarkable cloud failed (worth a retry). None: a bug, 500."""
     if isinstance(e, UploadError):
-        return HTTPException(e.status, str(e))
+        return e.status, str(e)
     if isinstance(e, sources.WrongKind):
-        return HTTPException(415, str(e))
-    if isinstance(e, ValueError):  # a PushError, or content a renderer could not use
-        return HTTPException(400, f"unusable file: {e}" if not isinstance(e, sources.PushError) else str(e))
+        return 415, str(e)
+    if isinstance(e, (sources.PushError, BadRequest)):
+        return 400, str(e)
+    if isinstance(e, Conflict):
+        return 409, str(e)
+    if isinstance(e, (NotFound, PageNotFound, FileNotFoundError)):
+        return 404, str(e)
     if isinstance(e, (CloudError, httpx.TransportError)):
-        return HTTPException(502, f"reMarkable cloud: {e}")
-    return e
+        return 502, f"reMarkable cloud: {e}"
+    if isinstance(e, ValueError):  # content a renderer could not use
+        log.warning("request refused", exc_info=e)
+        return 400, f"unusable: {e}"
+    return None
+
+
+async def _handle(request: Request, e: Exception):
+    found = _error(e)
+    if found is None:
+        raise e
+    return JSONResponse({"detail": found[1]}, found[0])
 
 
 @asynccontextmanager
@@ -155,51 +102,19 @@ def create_app() -> FastAPI:
     mcp_app = _mcp_app()
     app = FastAPI(title="Ink Bridge", lifespan=lifespan)
 
+    for known in (UploadError, ValueError, LookupError, FileNotFoundError, Conflict, CloudError, httpx.TransportError):
+        app.add_exception_handler(known, _handle)
+
     @app.get("/healthz")
     async def healthz():
-        return {"ok": True, "interpretation": "on" if get_settings().anthropic_api_key else "off"}
+        return {"ok": True}
 
-    @app.post("/poll")
-    async def poll():
-        result = await get_bridge().poll()
-        return {
-            "count": len(result.pulled),
-            "titles": [d.title for d in result.pulled],
-            "trilium_url": result.pulled[0].trilium_url if result.pulled else None,
-            "failed": [{"title": f.title, "stage": f.stage, "error": f.error} for f in result.failed],
-        }
+    app.include_router(routes.router)
 
     @app.post("/push")
-    async def push(
-        file: UploadFile | None = File(None),
-        url: str | None = Form(None),
-        title: str | None = Form(None),
-        ready_selector: str | None = Form(None),
-        layout: str = Form("pages"),
-    ):
-        """A file (PDF, HTML, Markdown or .rmdoc, told apart by its bytes, type and name) or a url.
-        ready_selector (rendered kinds) and layout (PDFs) as for push_document; refused (400) for
-        kinds they do not apply to. Returns {doc_id, title, tablet_paths, layout}, as every push does."""
-        if file is None and not url:
-            raise HTTPException(400, "send a file or a url")
-        try:
-            if file is None:
-                kw = {"source": sources.UrlSource(url), "source_kind": "url"}
-            else:
-                limit = get_settings().upload_max_mb * 2**20
-                data = await file.read(limit + 1)
-                if len(data) > limit:
-                    raise UploadError(413, f"file larger than {get_settings().upload_max_mb} MB")
-                kw = {
-                    "source": sources.from_bytes(data, filename=file.filename, content_type=file.content_type),
-                    "default_title": PurePath(file.filename or "").stem,
-                    "source_ref": file.filename,
-                }
-            options = sources.Options(ready_selector=ready_selector or None, layout=layout)
-            result = await get_bridge().push_document(title, options=options, **kw)
-        except Exception as e:
-            _raise_http(e)
-        return asdict(result)
+    async def push(request: Request):
+        """POST /api/docs under its old name, for Shortcuts."""
+        return await routes.push(request)
 
     @app.api_route("/upload/{token}", methods=["PUT", "POST"])
     async def upload(token: str, request: Request):
@@ -222,11 +137,11 @@ def create_app() -> FastAPI:
                     raise UploadError(413, f"upload larger than {get_settings().upload_max_mb} MB")
             source = sources.from_bytes(bytes(body), grant.kind)
             result = await get_bridge().push_document(
-                grant.title, source=source, options=grant.options, source_ref="upload",
+                grant.title, source=source, options=grant.options, target=Target(**grant.target), source_ref="upload",
             )
-        except BaseException as e:
+        except BaseException:
             uploads.release(grant)  # nothing is left on the tablet: a failed push undoes itself
-            _raise_http(e)
+            raise
         out = asdict(result)
         uploads.complete(grant, result.doc_id, out)
         return out
@@ -270,67 +185,6 @@ def create_app() -> FastAPI:
         if detail is None:
             raise HTTPException(404, "no such cache entry")
         return detail
-
-    # --- downloads: a document's files, fetched from the cloud, not the cache -----------------
-
-    async def visible_name(uuid: str) -> str:
-        node = snapshot().nodes.get(uuid)
-        if node is not None and node.metadata is not None:
-            return node.name
-        try:
-            meta = json.loads(await get_bridge().transport.download_file(uuid, f"{uuid}.metadata"))
-            return meta.get("visibleName") or uuid
-        except (FileNotFoundError, ValueError):
-            return uuid
-
-    @app.get("/api/docs/{uuid}/rmdoc")
-    async def download_rmdoc(uuid: str):
-        """The whole document as an .rmdoc (zip): the original PDF/EPUB, metadata and page strokes."""
-        try:
-            rmdoc = await get_bridge().transport.download(RemoteDoc(uuid, "", ""))
-        except FileNotFoundError as e:
-            raise HTTPException(404, "no such document") from e
-        name = rmdoc.metadata.get("visibleName") or await visible_name(uuid)
-        return file_response(rmdoc.to_zip(), download_name(name, uuid, ".rmdoc"))
-
-    @app.get("/api/docs/{uuid}/files/{name:path}")
-    async def download_file(uuid: str, name: str):
-        """One file of a document, by its name in the doc index ("<uuid>.pdf", "<uuid>/<page>.rm")."""
-        try:
-            data = await get_bridge().transport.download_file(uuid, name)
-        except FileNotFoundError as e:
-            raise HTTPException(404, str(e)) from e
-        return file_response(data, download_name(await visible_name(uuid), uuid, name))
-
-    # --- rendering: pages as the tablet shows them, ink included (see core/renderer.py) ---------
-
-    renders = RenderCache()
-
-    def page_or_404(fn, *args):
-        try:
-            return fn(*args)
-        except PageNotFound as e:
-            raise HTTPException(404, str(e)) from e
-
-    @app.get("/api/docs/{uuid}/pages")
-    async def doc_pages(uuid: str):
-        """Every page in tablet order: number, page ID, the PDF page behind it, ink, size in points."""
-        return {"pages": [p.as_dict() for p in (await renders.get(uuid)).pages]}
-
-    @app.get("/api/docs/{uuid}/pages/{number}.png")
-    async def page_png(uuid: str, number: int, width: int | None = Query(None, ge=32, le=4000)):
-        renderer = await renders.get(uuid)
-        png = await asyncio.to_thread(page_or_404, renderer.png, number, width)
-        name = download_name(await visible_name(uuid), uuid, f" p{number}.png")
-        return file_response(png, name, inline=True, cache="private, max-age=60")
-
-    @app.get("/api/docs/{uuid}/render.pdf")
-    async def render_pdf(uuid: str):
-        """The whole document rendered with its ink, fetched fresh from the tablet."""
-        renderer = await renders.get(uuid, fresh=True)
-        pdf = await asyncio.to_thread(page_or_404, renderer.pdf)
-        name = renderer.doc.metadata.get("visibleName") or await visible_name(uuid)
-        return file_response(pdf, download_name(name, uuid, " (rendered).pdf"))
 
     @app.get("/", include_in_schema=False)
     @app.get("/ui", include_in_schema=False)

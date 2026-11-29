@@ -3,7 +3,7 @@
 An agent with a shell asks for one over MCP (`create_upload`) and sends the file with
 `curl -T file.pdf <url>`, so large files never pass through the model's context. The URL is the
 credential: its token is a random secret, and the store keeps only the token's SHA-256 with the
-grant (title, kind, push options, expiry). Claiming a grant is one conditional UPDATE, so a URL pushes once,
+grant (title, kind, push options, target, expiry). Claiming a grant is one conditional UPDATE, so a URL pushes once,
 across the server and poller containers and across restarts, and expires after UPLOAD_TTL_S.
 
 A grant is created, then claimed by an upload, then done (it holds the push's result) or, if the
@@ -18,7 +18,7 @@ import hashlib
 import json
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .core.sources import CLASSES, KINDS, Options
@@ -45,6 +45,7 @@ class Grant:
     options: Options
     expires: float
     token_hash: str
+    target: dict[str, Any] = field(default_factory=dict)  # pipeline.Target's fields
     result: dict[str, Any] | None = None  # set once done: what the upload returned
 
 
@@ -57,8 +58,9 @@ class Uploads:
         self.store = store
         self.ttl_s = ttl_s
 
-    def create(self, title: str | None, kind: str = "pdf", options: Options | None = None) -> tuple[str, Grant]:
-        """A grant for one file of `kind`, pushed with `options`. A ValueError (a PushError for
+    def create(self, title: str | None, kind: str = "pdf", options: Options | None = None,
+               target: dict[str, Any] | None = None) -> tuple[str, Grant]:
+        """A grant for one file of `kind`, pushed with `options` to `target`. A ValueError (a PushError for
         options) if the options do not apply to the kind."""
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {', '.join(KINDS)}")
@@ -67,9 +69,10 @@ class Uploads:
         title = (title or "").strip()
         token = secrets.token_urlsafe(24)
         t = time.time()
-        grant = Grant(title, kind, options, t + self.ttl_s, token_hash(token))
+        grant = Grant(title, kind, options, t + self.ttl_s, token_hash(token), target or {})
+        kept = json.loads(options.to_json() or "{}") | ({"target": target} if target else {})
         self.store.upload_prune(t - KEEP_S)
-        self.store.upload_create(grant.token_hash, title, kind, options.to_json(), t, grant.expires)
+        self.store.upload_create(grant.token_hash, title, kind, json.dumps(kept) if kept else None, t, grant.expires)
         return token, grant
 
     def claim(self, token: str) -> Grant:
@@ -85,6 +88,7 @@ class Uploads:
         options = (Options.from_json(row["options"]) if row.get("options")
                    else Options(ready_selector=row["ready_selector"]))
         grant = Grant(row["title"], row["kind"], options, row["expires_at"], h,
+                      json.loads(row.get("options") or "{}").get("target") or {},
                       json.loads(row["result"]) if row.get("result") else None)
         if claimed or grant.result is not None:
             return grant

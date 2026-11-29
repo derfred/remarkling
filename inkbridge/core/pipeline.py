@@ -1,172 +1,74 @@
-"""push_document(), pull_document() and poll(): the paths every trigger (chat, phone, schedule) calls.
+"""InkBridge: what the HTTP API, the MCP tools and the poller call.
 
-A pushed document is tracked wherever it is on the tablet. pull_document() fetches its current ink
-on request; check_ink() notices new ink without downloading anything. poll() serves the flow with
-no agent: it pulls whatever the user moved to the Outbox, checks the tracked docs for new ink,
-then interprets what was pulled. Pulling needs only the transport; interpretation (handwriting ->
-marks) needs an interpreter and runs separately. Each stage records its failures on the doc.
+A bridge and nothing more: it finds, reads, pushes and changes documents on the tablet, and says
+what changed there. What any of it means, and what to do about it, is up to the agents using it.
 """
 
 from __future__ import annotations
 
-import asyncio
-import fcntl
 import json
 import logging
-import shutil
-from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field, replace
-from pathlib import Path
+import time
+from dataclasses import dataclass
 from typing import Any
 
 from ..config import Settings, get_settings
-from . import render, sources
-from .interpret import Interpreter, slice_strips
-from .overlay import overlay
-from .store import Doc, Store, now, open_store
-from .cloud import CloudTransport, RemoteDoc
-from .rmdoc import RmDoc
+from . import addpages, sources
+from .changes import Feed
+from .cloud import CloudTransport, Index, now_ms
+from .library import BadRequest, Conflict, Library, Node, NotFound
+from .reading import Reader
 from .sources import Options, Source
-from .trilium import Trilium
+from .store import Doc, Store, now, open_store
+from .textindex import KINDS as TEXT_KINDS
+from .textindex import TextIndex, snippet
 
 log = logging.getLogger(__name__)
+
+# Pages are not added to a document changed on the tablet this recently: it may still be open there.
+SETTLE_S = 60.0
+# Matching pages a search looks at.
+TEXT_ROWS = 2000
 
 
 @dataclass
 class PushResult:
-    """What every push returns (MCP, /push, /upload, the CLI): asdict() of it is the JSON."""
+    """What every push returns (MCP, HTTP, /upload, the CLI): asdict() of it is the JSON."""
 
-    doc_id: str  # the ID for every later call; a split doc's parts share it
+    doc_id: str  # names the document in every later call, as its uuid does
     title: str
     tablet_paths: list[str]
     layout: dict | None = None  # how the pages came out (PDFs, rendered content): see sources.Part
+    uuid: str | None = None
+    ink_version: str | None = None  # of the ink it arrived with
 
 
-@dataclass
-class PulledDoc:
-    doc_id: str
-    title: str
-    external: bool
-    strips: int
-    highlights: int
-    interpretation: str | None  # pending | done | failed | off
-    summary: str | None = None
-    marks: int | None = None
-    trilium_url: str | None = None
-    interpretation_error: str | None = None
-    new: bool = True  # False: the ink had not changed since the last pull, so nothing was fetched
+@dataclass(frozen=True)
+class Target:
+    """Where a push goes and what is remembered about it."""
+
+    folder: str | None = None  # default: the inbox
+    replaces: str | None = None  # the document this is a new version of
+    context: Any = None  # free-form, for whoever picks the document up later
+    append_to: str | None = None  # add it as pages of this document instead
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in vars(self).items() if v is not None}
 
 
-@dataclass
-class FailedDoc:
-    doc_id: str
-    title: str
-    rm_uuid: str | None
-    stage: str | None  # download | render | save
-    error: str | None
-    attempts: int
-    retry_at: float  # epoch seconds; a new version of the doc is retried at once
-
-
-@dataclass
-class InkChange:
-    doc_id: str
-    title: str
-    location: str | None
-    changed_pages: int  # pages whose ink differs from the last pull
-    ink_changed_at: float
-
-
-@dataclass
-class PollResult:
-    pulled: list[PulledDoc] = field(default_factory=list)
-    failed: list[FailedDoc] = field(default_factory=list)
-    changed: list[InkChange] = field(default_factory=list)  # tracked docs with new ink since the last poll
-
-
-class PullError(Exception):
-    """A pull failed at `stage`; the original exception is `__cause__`."""
-
-    def __init__(self, stage: str, cause: Exception):
-        super().__init__(f"{stage}: {cause}")
-        self.stage = stage
-
-
-# A failed pull or interpretation of the same version is retried after 1, 2, 4, ... minutes, at most 6 h.
-RETRY_BASE_S = 60.0
-RETRY_MAX_S = 6 * 3600.0
-
-
-def retry_at(failed_at: float, attempts: int) -> float:
-    return failed_at + min(RETRY_BASE_S * 2 ** max(attempts - 1, 0), RETRY_MAX_S)
-
-
-def interpretation_status(doc: Doc) -> str | None:
-    if doc.interpret_status:
-        return doc.interpret_status
-    # Pulled before interpretation had its own status: it ran in the same step.
-    return "done" if doc.feedback and "summary" in doc.feedback else None
-
-
-def has_new_ink(doc: Doc) -> bool:
-    """Whether the ink on the tablet, as last checked, differs from what was last pulled."""
-    return doc.ink_seen is not None and doc.ink_seen != (doc.ink_pulled or {})
-
-
-def changed_page_ids(doc: Doc) -> list[str]:
-    pulled = doc.ink_pulled or {}
-    return [p for p, h in (doc.ink_seen or {}).items() if pulled.get(p) != h]
-
-
-class NotOnTablet(LookupError):
-    pass
-
-
-def _describe(e: BaseException | None) -> str:
-    return f"{type(e).__name__}: {e}" if e is not None else "unknown error"
-
-
-def _pulled(doc: Doc) -> PulledDoc:
-    fb = doc.feedback or {}
-    done = doc.interpret_status == "done"
-    return PulledDoc(
-        doc_id=doc.doc_id,
-        title=doc.title,
-        external=doc.source_kind == "external",
-        strips=len(list(doc.path.glob("strip-*.png"))) if doc.path and doc.path.exists() else 0,
-        highlights=len(fb.get("highlights") or []),
-        interpretation=interpretation_status(doc),
-        summary=fb.get("summary") if done else None,
-        marks=len(fb.get("marks") or []) if done else None,
-        trilium_url=doc.trilium_url,
-        interpretation_error=doc.interpret_error if doc.interpret_status == "failed" else None,
-    )
-
-
-def _failed(doc: Doc) -> FailedDoc:
-    return FailedDoc(
-        doc_id=doc.doc_id, title=doc.title, rm_uuid=doc.rm_uuid, stage=doc.error_stage, error=doc.error,
-        attempts=doc.attempts, retry_at=retry_at(doc.failed_at or 0, doc.attempts),
-    )
+def _has(text: str, terms: list[str]) -> bool:
+    return all(t.lower() in text.lower() for t in terms)
 
 
 class InkBridge:
-    def __init__(
-        self,
-        settings: Settings | None = None,
-        store: Store | None = None,
-        transport: CloudTransport | None = None,
-        interpreter: Interpreter | None = None,
-        trilium: Trilium | None = None,
-    ):
+    def __init__(self, settings: Settings | None = None, store: Store | None = None,
+                 transport: CloudTransport | None = None):
         self.settings = settings or get_settings()
         self.store = store or open_store(self.settings)
         self._transport = transport
-        self._interpreter = interpreter
-        self._trilium = trilium
-        self._poll_lock = asyncio.Lock()  # pulls
-        self._interpret_lock = asyncio.Lock()
-        self._background: set[asyncio.Task] = set()
+        if transport is not None:
+            transport.on_write = self.store.own_write
+        self._parts: dict[str, Any] = {}
 
     @property
     def transport(self) -> CloudTransport:
@@ -176,46 +78,125 @@ class InkBridge:
                 s.rm_device_token, s.rm_auth_host, s.rm_sync_host,
                 cache=self.store, notifications_url=s.rm_notifications_url,
             )
+            self._transport.on_write = self.store.own_write
         return self._transport
 
-    @property
-    def interpreter(self) -> Interpreter | None:
-        """None without ANTHROPIC_API_KEY: documents are still pulled, just not interpreted."""
-        if self._interpreter is None and self.settings.anthropic_api_key:
-            self._interpreter = Interpreter(self.settings.anthropic_api_key, self.settings.interpret_model)
-        return self._interpreter
+    def _part(self, name: str, make):
+        if name not in self._parts:
+            self._parts[name] = make()
+        return self._parts[name]
 
     @property
-    def trilium(self) -> Trilium | None:
-        if self._trilium is None and self.settings.trilium_enabled:
-            s = self.settings
-            self._trilium = Trilium(s.trilium_url, s.trilium_etapi_token, s.trilium_parent_note, s.trilium_public_url)
-        return self._trilium
+    def library(self) -> Library:
+        return self._part("library", lambda: Library(self.transport, self.store))
+
+    @property
+    def reader(self) -> Reader:
+        return self._part("reader", lambda: Reader(
+            self.transport, self.library, self.store, self.settings.rm_page_width_units))
+
+    @property
+    def feed(self) -> Feed:
+        return self._part("feed", lambda: Feed(self.transport, self.library, self.store))
+
+    @property
+    def text_index(self) -> TextIndex:
+        return self._part("text_index", lambda: TextIndex(
+            self.transport, self.library, self.store, self.settings.text_index_max_mb))
 
     async def aclose(self) -> None:
-        await self.drain()
         if self._transport is not None:
             await self._transport.aclose()
-        if self._trilium is not None:
-            await self._trilium.aclose()
 
-    async def drain(self) -> None:
-        """Wait for background work (interpretation after pull_document)."""
-        while self._background:
-            await asyncio.gather(*self._background, return_exceptions=True)
+    # --- find ---------------------------------------------------------------------------------
 
-    def _spawn(self, coro) -> None:
-        task = asyncio.create_task(coro)
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
+    async def search(self, query: str = "", *, within: list[str] | None = None, limit: int = 20, offset: int = 0,
+                     path: str | None = None, **filters: Any) -> dict[str, Any]:
+        """Documents by name and text (every word must be in the name, or on one page), with the
+        `Library.list` filters. Without a query, all of them; with only `within`, those that have
+        any such text (e.g. every highlight)."""
+        kinds = within or ["name", *TEXT_KINDS]
+        unknown = set(kinds) - {"name", *TEXT_KINDS}
+        if unknown:
+            raise BadRequest(f"unknown 'in' {', '.join(sorted(unknown))}; there are name, {', '.join(TEXT_KINDS)}")
+        if path is not None:
+            node = await self.library.get("/" + path.lstrip("/"), folders=True)
+            return {"total": 1, "documents": [node.summary()]}
+        listed = await self._listed(filters)
+        terms = query.split()
+        hits: dict[str, list[dict[str, Any]]] = {}
+        rows: list[dict[str, Any]] = []
+        text_kinds = [k for k in kinds if k != "name"]
+        if text_kinds and (terms or within):
+            by_uuid = {n.uuid: n for n in listed}
+            rows = self.store.text_search(terms, text_kinds, TEXT_ROWS)
+            for row in rows:
+                node = by_uuid.get(row["rm_uuid"])
+                if node is not None:
+                    hits.setdefault(node.uuid, []).append(row)
+        scored: list[tuple[int, Node]] = []
+        for node in listed:
+            score = 0
+            if "name" in kinds and terms:
+                score = (3 if _has(node.name, terms) else
+                         2 if _has(f"{node.path} {' '.join(node.content.tags)}", terms) else 0)
+            if not terms and not within or score or node.uuid in hits:
+                scored.append((score, node))
+        if terms:
+            # Stable: within a rank, the order asked for (most recent first).
+            scored.sort(key=lambda x: -x[0])
+        docs = []
+        for _, node in scored[offset:offset + limit]:
+            item = node.summary()
+            if node.uuid in hits:
+                item["matches"] = [self._match(node, r, terms) for r in hits[node.uuid][:5]]
+                if len(hits[node.uuid]) > 5:
+                    item["more_matches"] = len(hits[node.uuid]) - 5
+            docs.append(item)
+        out = {"total": len(scored), "documents": docs}
+        if offset + limit < len(scored):
+            out["next_offset"] = offset + limit
+        if len(rows) >= TEXT_ROWS:
+            out["truncated"] = "too many pages match; not all were looked at. Add words or filters."
+        pending = len(await self.text_index.pending()) if terms and text_kinds else 0
+        if pending:
+            out["not_indexed"] = pending  # their text is not searched yet
+        return out
 
-    def _pull_lock(self):
-        return _file_lock(self.settings.data_dir / "poll.lock")
+    async def _listed(self, filters: dict[str, Any]) -> list[Node]:
+        nodes = await self.library.list(**filters)
+        if filters.get("kind") is None and filters.get("folder") is not None and filters.get("recursive") is False:
+            # A folder's own listing shows the folders in it too.
+            nodes = await self.library.list(**{**filters, "kind": "folder"}) + nodes
+        return nodes
 
-    def doc_dir(self, doc_id: str) -> Path:
-        return self.settings.data_dir / "docs" / doc_id
+    @staticmethod
+    def _match(node: Node, row: dict[str, Any], terms: list[str]) -> dict[str, Any]:
+        out: dict[str, Any] = {"in": row["kind"], "text": snippet(row["text"], terms)}
+        if row["kind"] == "print":
+            pdf_page = int(row["page"])
+            if node.content.file_type == "epub":
+                return {"page": pdf_page + 1, **out}
+            number = next((i for i, (_, p) in enumerate(node.content.pages, start=1) if p == pdf_page), None)
+        else:
+            number = next((i for i, (p, _) in enumerate(node.content.pages, start=1) if p == row["page"]), None)
+            if row["kind"] == "transcript" and node.ink.get(row["page"]) != row["ink"]:
+                out["stale"] = True
+        return {"page": number, **out}
 
-    # --- push -------------------------------------------------------------------------------
+    async def info(self, ref: str) -> dict[str, Any]:
+        try:
+            node = await self.library.get(ref, folders=True)
+        except NotFound:
+            # A push that is no longer on the tablet: what is remembered of it.
+            docs = [d for d in ([self.store.get(ref)] if "." in ref else self.store.parts(ref)) if d]
+            if not docs:
+                raise
+            return {"doc_id": ref, "name": docs[0].title, "on_tablet": False,
+                    **({"earlier_feedback": docs[0].feedback} if docs[0].feedback else {})}
+        return self.reader.info(node, await self.library.nodes())
+
+    # --- push ---------------------------------------------------------------------------------
 
     async def push_document(
         self,
@@ -228,11 +209,12 @@ class InkBridge:
         rmdoc: bytes | None = None,
         source: Source | None = None,
         options: Options | None = None,
+        target: Target | None = None,
         default_title: str | None = None,
         source_kind: str | None = None,
         source_ref: str | None = None,
     ) -> PushResult:
-        """Put content in the Inbox: a `source`, or exactly one of html, markdown, pdf, url, rmdoc.
+        """Put content on the tablet: a `source`, or exactly one of html, markdown, pdf, url, rmdoc.
 
         Every kind runs the same steps: resolve the title (given, else from the content, else
         `default_title`, else "Untitled"), mint a doc ID, let the source prepare its parts, record
@@ -242,42 +224,48 @@ class InkBridge:
         to the source's kind.
         """
         source = source or sources.from_args(html=html, markdown=markdown, pdf=pdf, url=url, rmdoc=rmdoc)
-        options = options or Options()
+        options, target = options or Options(), target or Target()
         options.check(source)
+        if target.append_to:
+            if target.folder or target.replaces or target.context is not None:
+                raise BadRequest("append_to adds to a document: folder, replaces and context do not apply")
+            return await self._append(target.append_to, source, options)
+        replaced = await self.library.get(target.replaces) if target.replaces else None
         title = sources.resolve_title(title, source, default_title)
         base_id = self.store.mint_id()
         parts = await source.prepare(base_id, title, options=options, settings=self.settings)
+        folder = target.folder if target.folder is not None else self.settings.inbox_folder
 
-        # Recorded before the upload: a crash part-way leaves a visible record that holds the ID,
-        # and a doc that reached the tablet is still found by the ID in its name.
-        docs = []
-        for part in parts:
-            d = self.doc_dir(part.doc_id)
-            render.write(d / "original.pdf", part.original_pdf)
-            for name, data in part.keep.items():
-                render.write(d / name, data)
-            docs.append(self.store.upsert(Doc(
-                doc_id=part.doc_id, base_id=base_id, title=title, source_kind=source_kind or source.kind,
-                source_ref=source_ref or source.ref, status="pushing", dir=str(d),
-                ink_seen=part.ink, ink_pulled=part.ink,
-            )))
+        # Recorded before the upload: a crash part-way leaves a visible record that holds the ID.
+        docs = [self.store.upsert(Doc(
+            doc_id=part.doc_id, base_id=base_id, title=title, source_kind=source_kind or source.kind,
+            source_ref=source_ref or source.ref, status="pushing",
+        )) for part in parts]
         uploaded: list[str] = []
         try:
             for part, doc in zip(parts, docs):
-                rm_uuid = await self.transport.upload_document(
-                    part.files, part.name, self.settings.inbox_folder, metadata=part.metadata)
+                rm_uuid = await self.transport.upload_document(part.files, part.name, folder, metadata=part.metadata)
                 uploaded.append(rm_uuid)
-                self._set(doc, rm_uuid=rm_uuid, status="pushed", pushed_at=now())
+                doc.rm_uuid, doc.status, doc.pushed_at = rm_uuid, "pushed", now()
+                self.store.update(doc.doc_id, rm_uuid=rm_uuid, status="pushed", pushed_at=doc.pushed_at)
+                if replaced is not None or target.context is not None or part.areas:
+                    self.store.info_set(rm_uuid, context=target.context, areas=part.areas or None,
+                                        replaces=replaced.uuid if replaced is not None else None)
         except Exception:
             log.exception("push failed; undoing it", extra={"doc_id": base_id, "uploaded": len(uploaded)})
             await self._undo_push(docs, uploaded)
             raise
         log.info("pushed", extra={"doc_id": base_id, "kind": source.kind, "parts": len(parts)})
-        return PushResult(base_id, title, [f"/{self.settings.inbox_folder}/{p.name}" for p in parts],
-                          parts[0].layout if len(parts) == 1 else None)
+        node = await self.library.get(uploaded[0]) if len(parts) == 1 else None
+        if node is not None:
+            self.store.ink_version_put(node.uuid, node.ink_version, node.ink)
+        where = "/" + "/".join(p for p in folder.split("/") if p)
+        return PushResult(base_id, title, [f"{where.rstrip('/')}/{p.name}" for p in parts],
+                          parts[0].layout if len(parts) == 1 else None, uploaded[0] if len(parts) == 1 else None,
+                          node.ink_version if node is not None else None)
 
     async def _undo_push(self, docs: list[Doc], uploaded: list[str]) -> None:
-        """Take a failed push back: trash what reached the tablet, drop the records and files."""
+        """Take a failed push back: trash what reached the tablet, drop the records."""
         for rm_uuid in uploaded:
             try:
                 await self.transport.trash(rm_uuid)
@@ -285,446 +273,165 @@ class InkBridge:
                 log.exception("could not trash a part of a failed push", extra={"rm_uuid": rm_uuid})
         for doc in docs:
             self.store.delete(doc.doc_id)
-            if doc.path:
-                shutil.rmtree(doc.path, ignore_errors=True)
 
-    # --- pull -------------------------------------------------------------------------------
-    # A pull downloads a document from the Outbox, renders its ink over the original, saves the
-    # result and archives it. It needs only the reMarkable transport. Interpretation (handwriting
-    # -> marks, below) runs afterwards on what the pull saved, and its failure never undoes a pull.
+    async def _append(self, ref: str, source: Source, options: Options) -> PushResult:
+        """Add content as pages at the end of a document."""
+        node = await self.library.get(ref)
+        self._settled(node)
+        if node.content.file_type == "notebook":
+            if not isinstance(source, sources.MarkdownSource):
+                raise BadRequest("a notebook takes text only (markdown, added as typed text)")
+            more, areas, layout = addpages.text_page(source.markdown), [], None
+        elif ".pdf" in node.files:
+            if source.kind == "rmdoc":
+                raise BadRequest("an .rmdoc cannot be added as pages")
+            [part] = await source.prepare(node.doc_id or "added", node.title, options=options, settings=self.settings)
+            more, areas, layout = part.files[".pdf"], part.areas, part.layout
+        else:
+            raise BadRequest(f"pages cannot be added to a {node.content.file_type or 'document'} like this")
+        u, added = node.uuid, {}
 
-    async def poll(self) -> PollResult:
-        """Pull everything in the Outbox, note new ink on tracked docs, then interpret what is due.
-        The poller and poll_now call this."""
-        result = await self.poll_outbox()
-        result.changed = await self.check_ink()
-        await self.interpret_pending()
-        for i, p in enumerate(result.pulled):
-            if (doc := self.store.get(p.doc_id)) is not None:
-                result.pulled[i] = _pulled(doc)
-        return result
+        async def change(index: Index, meta: dict):
+            files = {e.id.removeprefix(u): e for e in index.entries}
+            content = json.loads(await self.transport.get_blob(files[".content"].hash, files[".content"].id))
+            out: dict[str, bytes] = {}
+            if node.content.file_type == "notebook":
+                content, ids = addpages.extend(content, 1, None)
+                out[f"{u}/{ids[0]}.rm"] = more
+                added["count"] = 1
+            else:
+                pdf = await self.transport.get_blob(files[".pdf"].hash, files[".pdf"].id)
+                out[f"{u}.pdf"], had, count = addpages.join(pdf, more)
+                content, ids = addpages.extend(content, count, had)
+                added.update(had=had, count=count)
+            if ".pagedata" in files:
+                lines = (await self.transport.get_blob(files[".pagedata"].hash, files[".pagedata"].id)).splitlines()
+                out[f"{u}.pagedata"] = b"\n".join([*lines, *[b"Blank"] * added["count"]])
+            out[f"{u}.content"] = json.dumps(content).encode()
+            return {}, out
 
-    async def poll_outbox(self) -> PollResult:
-        """Pull everything in the Outbox. Idempotent; concurrent calls run one at a time.
+        await self.transport.edit(u, change)
+        if areas:
+            known = self.store.info_get(u)["areas"] or []
+            self.store.info_set(u, areas=known + [{**a, "page": a["page"] + added["had"]} for a in areas])
+        after = await self.library.get(u)
+        self.store.ink_version_put(u, after.ink_version, after.ink)
+        last = after.content.page_count or 0
+        log.info("pages added", extra={"rm_uuid": u, "pages": added["count"]})
+        return PushResult(node.doc_id or u, node.title, [node.path],
+                          {**(layout or {}), "added_pages": list(range(last - added["count"] + 1, last + 1))},
+                          u, after.ink_version)
 
-        The asyncio lock covers callers in this process; the file lock covers the poller container,
-        which shares the data volume. A document that failed is retried when its version changes,
-        or after a backoff (see `retry_at`); meanwhile it is reported in `failed` without a retry.
-        """
-        async with self._poll_lock, self._pull_lock():
-            result = PollResult()
-            for remote in await self.transport.list_folder(self.settings.outbox_folder):
-                outcome = await self._pull_one(remote)
-                if isinstance(outcome, PulledDoc):
-                    result.pulled.append(outcome)
-                elif isinstance(outcome, FailedDoc):
-                    result.failed.append(outcome)
-            return result
+    def _settled(self, node: Node) -> None:
+        age = time.time() - (node.modified or 0)
+        if age < SETTLE_S and node.hash not in self.store.own_writes([node.hash]):
+            raise Conflict(f"{node.title!r} was changed on the tablet {age:.0f} s ago and may be open; "
+                           f"try again once it has been left alone for {SETTLE_S:.0f} s")
 
-    async def _pull_one(self, remote: RemoteDoc) -> PulledDoc | FailedDoc | None:
-        known = self.store.by_rm_uuid(remote.uuid) or self._get(render.id_from_title(remote.name))
-        if known and known.status == "pulled" and known.rm_hash == remote.version:
-            # Pulled already but the move to Archive did not land; finish it.
-            try:
-                await self.transport.move(remote, self.settings.archive_folder)
-            except Exception:
-                log.exception("archive failed", extra={"doc_name": remote.name, "rm_uuid": remote.uuid})
-            return None
-        if (known and known.status == "failed" and known.error_version == remote.version
-                and now() < retry_at(known.failed_at or 0, known.attempts)):
-            return _failed(known)
-        return await self._attempt(remote, known, archive=True)
+    # --- change -------------------------------------------------------------------------------
 
-    async def _attempt(self, remote: RemoteDoc, known: Doc | None, archive: bool) -> PulledDoc | FailedDoc:
-        try:
-            return await self._pull(remote, known, archive)
-        except PullError as e:
-            stage, cause = e.stage, e.__cause__
-        except Exception as e:  # after the files were written: storing the result
-            stage, cause = "save", e
-        log.error("pull failed", extra={"doc_name": remote.name, "rm_uuid": remote.uuid, "stage": stage}, exc_info=cause)
-        return self._record_failure(remote, known, stage, cause)
+    async def update(self, ref: str, *, name: str | None = None, folder: str | None = None,
+                     tags: list[str] | None = None, pinned: bool | None = None, trashed: bool | None = None,
+                     **info: Any) -> dict[str, Any]:
+        """Rename, move, tag, pin, trash or restore a document or folder; `info` may set its context
+        and replaces (None clears them). Returns what it is now."""
+        node = await self.library.get(ref, folders=True)
+        if name is not None and not name.strip():
+            raise BadRequest("name must not be empty")
+        if node.folder and (tags is not None or info):
+            raise BadRequest("tags, context and replaces are for documents")
+        if trashed and folder is not None:
+            raise BadRequest("either trash it or move it")
+        if info.get("replaces"):
+            info["replaces"] = (await self.library.get(info["replaces"])).uuid
+            if info["replaces"] == node.uuid:
+                raise BadRequest("a document cannot replace itself")
+        fields: dict[str, Any] = {}
+        if name is not None:
+            fields["visibleName"] = name.strip()
+        if pinned is not None:
+            fields["pinned"] = pinned
+        if trashed:
+            fields["parent"] = "trash"
+        elif folder is not None or (trashed is False and node.trashed):
+            # Restored to the top level unless it says where: what it was in is not kept.
+            fields["parent"] = await self._folder(node, folder or "/")
+            fields["deleted"] = False
+        if fields or tags is not None:
+            async def change(index: Index, meta: dict):
+                if tags is None:
+                    return fields, {}
+                entry = index.get(f"{node.uuid}.content")
+                content = json.loads(await self.transport.get_blob(entry.hash, entry.id))
+                known = {t["name"]: t for t in content.get("tags") or [] if isinstance(t, dict) and t.get("name")}
+                content["tags"] = [known.get(t) or {"name": t, "timestamp": int(now_ms())}
+                                   for t in dict.fromkeys(t.strip() for t in tags) if t]
+                return fields, {entry.id: json.dumps(content).encode()}
 
-    async def _pull(self, remote: RemoteDoc, known: Doc | None, archive: bool) -> PulledDoc:
-        stage = "download"
-        try:
-            rmdoc = await self.transport.download(remote)
-            stage = "render"
-            ov = overlay(rmdoc, rm_width=self.settings.rm_page_width_units)
-            # Notebooks (and EPUBs) have no PDF: their "original" is the rendering without ink,
-            # i.e. the template and any typed text.
-            original = rmdoc.pdf or ov.text_pdf
-            if rmdoc.pdf is None:
-                log.info("no PDF; using the rendered pages", extra={
-                    "doc_name": remote.name, "rm_uuid": remote.uuid, "file_type": rmdoc.content.get("fileType") or "notebook"})
-            strips = slice_strips(ov, original)
-            doc = self._identify(remote, rmdoc, known)
-            stage = "save"
-            d = self.doc_dir(doc.doc_id)
-            # The raw document, strokes included: what interpretation (and any later model) reads.
-            render.write(d / "ink.rmdoc", rmdoc.to_zip())
-            render.write(d / "original.pdf", original)
-            render.write(d / "annotated.pdf", ov.annotated_pdf)
-            render.write(d / "annotated.png", ov.png)
-            for old in d.glob("strip-*.png"):
-                old.unlink()
-            for s in strips:
-                render.write(d / f"strip-{s.index:02d}.png", s.png)
-        except Exception as e:
-            raise PullError(stage, e) from e
+            await self.transport.edit(node.uuid, change)
+        if info:
+            self.store.info_set(node.uuid, **info)
+        return await self.info(node.uuid)
 
-        external = doc.source_kind == "external"
-        if external:
-            doc.title = remote.name
-        feedback: dict[str, Any] = {
-            "doc_id": doc.doc_id,
-            "title": doc.title,
-            "source": {"kind": doc.source_kind, "ref": doc.source_ref},
-            "highlights": ov.highlights,
-        }
-        if external:
-            feedback["tags"] = ["external"]
-        (d / "feedback.json").write_text(json.dumps(feedback, indent=2, ensure_ascii=False))
+    async def _folder(self, node: Node, path: str) -> str:
+        parent = await self.transport.ensure_folder(path)
+        nodes = await self.library.nodes()
+        above = parent
+        while above in nodes:
+            if above == node.uuid:
+                raise BadRequest("a folder cannot be moved into itself")
+            above = nodes[above].parent
+        return parent
 
-        doc.rm_uuid = remote.uuid
-        doc.feedback = feedback
-        doc.pulled_at = now()
-        doc.dir = str(d)
-        doc.status = "pulled"
-        doc.error = doc.error_stage = doc.error_version = doc.failed_at = None
-        doc.attempts = 0
-        doc.interpret_status = "pending" if self.interpreter else "off"
-        doc.interpret_error = doc.interpret_failed_at = None
-        doc.interpret_attempts = 0
-        # Saved before the move with the pre-move version: if the move fails, the next poll only
-        # retries the move. The move itself changes the version, so a doc moved back to Outbox later
-        # is pulled again and updates its note.
-        doc.rm_hash = remote.version
-        doc.ink_seen = doc.ink_pulled = remote.pages
-        doc.location = remote.location or doc.location
-        self.store.upsert(doc)
-        if known and known.doc_id != doc.doc_id and known.source_kind == "external" and known.pulled_at is None:
-            # A placeholder made when an earlier attempt failed before the doc could be identified.
-            self.store.delete(known.doc_id)
-        if doc.interpret_status == "off":
-            await self._file_note(doc)
-        if archive:
-            try:
-                await self.transport.move(remote, self.settings.archive_folder)
-            except Exception:
-                log.exception("archive failed; the next poll retries", extra={"doc_name": remote.name, "rm_uuid": remote.uuid})
-        return _pulled(doc)
+    async def trash(self, ref: str) -> dict[str, Any]:
+        """Move a document or folder to the tablet's trash, where the user can still restore it."""
+        node = await self.library.get(ref, folders=True)
+        if not node.trashed:
+            await self.transport.trash(node.uuid)
+        return {"trashed": node.uuid, "name": node.title}
 
-    def _get(self, doc_id: str | None) -> Doc | None:
-        return self.store.get(doc_id) if doc_id else None
+    # --- transcripts --------------------------------------------------------------------------
 
-    def _identify(self, remote: RemoteDoc, rmdoc: RmDoc, known: Doc | None) -> Doc:
-        """The stored doc a download belongs to: by the ID stamped into its PDF, else by the ID in
-        its tablet name, else by its reMarkable UUID; a new external doc if none matches.
+    async def put_transcript(self, ref: str, page: int | str, text: str, *, ink: str | None = None,
+                             kind: str = "text", data: Any = None, author: str | None = None) -> dict[str, Any]:
+        """Keep an agent's reading of a page. `ink` is the strokes hash it was read from, as the page's
+        ink reads give it; without one, the page's current ink."""
+        node = await self.library.get(ref)
+        page_id = node.page_id(page)
+        current = node.ink.get(page_id) if page_id else None
+        if current is None:
+            raise Conflict(f"page {page} of {node.title!r} has no ink to transcribe")
+        if not kind.strip() or not (text.strip() or data is not None):
+            raise BadRequest("a transcript needs a kind, and text or data")
+        if ink and ink != current and self.store.page_items_get(ink) is None:
+            raise BadRequest(f"no such ink: {ink!r}; give the page's \"ink\" as it was read, or leave it out")
+        self.store.transcript_put(node.uuid, page_id, kind.strip(), ink or current, text, data, author)
+        return {"uuid": node.uuid, "page": node.page_number(page), "kind": kind.strip(), "ink": ink or current,
+                "stale": bool(ink) and ink != current}
 
-        A doc already tracked under this reMarkable UUID wins: a pushed .rmdoc can carry the ID of
-        the doc it was exported from in its PDF."""
-        if known and known.rm_uuid == remote.uuid and known.source_kind != "external":
-            return known
-        doc_id = (render.read_id(rmdoc.pdf) if rmdoc.pdf else None) or render.id_from_title(remote.name)
-        doc = self._get(doc_id) or known
-        if doc is None:
-            doc_id = doc_id or f"ext-{remote.uuid[:8]}"
-            return Doc(doc_id=doc_id, base_id=doc_id.split(".")[0], title=remote.name,
-                       source_kind="external", status="external")
-        return doc
+    async def transcripts(self, ref: str, kind: str | None = None) -> dict[str, Any]:
+        """Every transcript of a document, of older ink versions too, newest first."""
+        node = await self.library.get(ref)
+        numbers = {p: i for i, (p, _) in enumerate(node.content.pages, start=1)}
+        return {"uuid": node.uuid, "name": node.title, "transcripts": [
+            {"page": numbers.get(t["page_id"]), "page_id": t["page_id"], "kind": t["kind"], "ink": t["ink"],
+             "stale": node.ink.get(t["page_id"]) != t["ink"], "text": t["text"], "data": t["data"],
+             "by": t["author"], "at": t["updated_at"]}
+            for t in self.store.transcripts(node.uuid, kind=kind)]}
 
-    def _record_failure(self, remote: RemoteDoc, known: Doc | None, stage: str, cause: BaseException | None) -> FailedDoc:
-        doc = known or Doc(
-            doc_id=f"ext-{remote.uuid[:8]}", base_id=f"ext-{remote.uuid[:8]}", title=remote.name,
-            source_kind="external",
-        )
-        doc.attempts = doc.attempts + 1 if doc.error_version == remote.version else 1
-        doc.status = "failed"
-        doc.rm_uuid = remote.uuid
-        doc.error = _describe(cause)
-        doc.error_stage = stage
-        doc.error_version = remote.version
-        doc.failed_at = now()
-        self.store.upsert(doc)
-        return _failed(doc)
+    async def delete_transcript(self, ref: str, page: int | str, kind: str = "text") -> int:
+        node = await self.library.get(ref)
+        return self.store.transcript_delete(node.uuid, node.page_id(page) or "", kind)
 
-    # --- interpret --------------------------------------------------------------------------
+    # --- changes ------------------------------------------------------------------------------
 
-    async def interpret_pending(self) -> list[str]:
-        """Interpret the pulled docs that are due; returns their doc IDs. A no-op without an interpreter."""
-        if self.interpreter is None:
-            return []
-        # Its own lock, not the pull lock: a pull must not wait for a model call.
-        async with self._interpret_lock, _file_lock(self.settings.data_dir / "interpret.lock"):
-            done = []
-            for doc in self.store.interpret_due():
-                if doc.interpret_status == "failed" and now() < retry_at(
-                        doc.interpret_failed_at or 0, doc.interpret_attempts):
-                    continue
-                await self._interpret(doc)
-                done.append(doc.doc_id)
-            return done
-
-    async def _interpret(self, doc: Doc) -> None:
-        d = doc.path
-        try:
-            rmdoc = RmDoc.from_zip((d / "ink.rmdoc").read_bytes())
-            ov = overlay(rmdoc, rm_width=self.settings.rm_page_width_units)
-            original = (d / "original.pdf").read_bytes()
-            interpreted = await self.interpreter.interpret(ov, original, doc.title)
-        except Exception as e:
-            if self._repulled(doc):
-                return
-            log.exception("interpretation failed", extra={"doc_id": doc.doc_id})
-            self._set(doc, interpret_status="failed", interpret_error=_describe(e),
-                      interpret_attempts=doc.interpret_attempts + 1, interpret_failed_at=now())
-            return
-        if self._repulled(doc):
-            return
-        feedback = {
-            **(doc.feedback or {}),
-            **{k: interpreted[k] for k in ("highlights", "marks", "free_notes", "summary")},
-        }
-        (d / "feedback.json").write_text(json.dumps(feedback, indent=2, ensure_ascii=False))
-        self._set(doc, feedback=feedback, interpret_status="done", interpret_error=None,
-                  interpret_failed_at=None, interpret_attempts=0)
-        await self._file_note(doc)
-
-    def _repulled(self, doc: Doc) -> bool:
-        """Whether a pull replaced the doc's files while they were being interpreted. Its result is
-        then dropped: the new pull is pending interpretation itself."""
-        current = self.store.get(doc.doc_id)
-        if current is None or current.pulled_at != doc.pulled_at:
-            log.info("pulled again during interpretation; dropping the result", extra={"doc_id": doc.doc_id})
-            return True
-        return False
-
-    def _set(self, doc: Doc, **fields: Any) -> None:
-        """Update some fields of a doc, in the store and on `doc`, without rewriting the others
-        (which a concurrent pull or ink check may have changed)."""
-        self.store.update(doc.doc_id, **fields)
-        for k, v in fields.items():
-            setattr(doc, k, v)
-
-    async def _file_note(self, doc: Doc) -> None:
-        """Create or update the doc's Trilium note. Best effort: the feedback is kept locally."""
-        if not self.trilium:
-            return
-        d = doc.path
-        try:
-            original = d / "original.pdf"
-            doc.trilium_note_id = await self.trilium.upsert(
-                doc.doc_id,
-                doc.title if doc.source_kind == "external" else f"{doc.title} · {doc.doc_id}",
-                doc.feedback or {},
-                (d / "annotated.pdf").read_bytes(),
-                original.read_bytes() if original.exists() else None,
-                doc.trilium_note_id,
-            )
-            self._set(doc, trilium_note_id=doc.trilium_note_id, trilium_url=self.trilium.note_url(doc.trilium_note_id))
-        except Exception:
-            log.exception("Trilium upload failed; feedback is kept locally", extra={"doc_id": doc.doc_id})
-
-    # --- tracked documents ------------------------------------------------------------------
-    # A pushed doc is followed by its reMarkable UUID, in any folder. Its ink is the set of .rm
-    # file hashes in its index: opening or moving it changes the doc's version but not those,
-    # so they tell new strokes apart from everything else. Checking costs no downloads.
-
-    def _docs(self, doc_id: str) -> list[Doc]:
-        doc_id = doc_id.strip()
-        return [d for d in ([self.store.get(doc_id)] if "." in doc_id else self.store.parts(doc_id)) if d]
-
-    async def check_ink(self, docs: list[Doc] | None = None) -> list[InkChange]:
-        """Record the current ink and folder of tracked docs (all, or `docs`); return the docs whose
-        ink changed since the last check. A doc gone from the tablet is marked removed."""
-        docs = [d for d in (self.store.tracked() if docs is None else docs) if d.rm_uuid and d.removed_at is None]
-        if not docs:
-            return []
-        states = await self.transport.inspect({d.rm_uuid for d in docs})
-        changes, t = [], now()
-        for d in docs:
-            remote = states.get(d.rm_uuid)
-            if remote is None:
-                log.info("doc no longer on the tablet", extra={"doc_id": d.doc_id, "rm_uuid": d.rm_uuid})
-                self._set(d, location=None, removed_at=t)
-                continue
-            fields: dict[str, Any] = {}
-            if remote.location != d.location:
-                fields["location"] = remote.location
-            if remote.pages != d.ink_seen:
-                fields["ink_seen"] = remote.pages
-                if d.ink_seen is None and d.status == "pulled" and d.ink_pulled is None:
-                    # Pulled before ink was tracked: assume the pull got what is there now.
-                    fields["ink_pulled"] = remote.pages
-                elif d.ink_seen is not None or remote.pages:
-                    fields["ink_changed_at"] = t
-            if fields:
-                self._set(d, **fields)
-            if "ink_changed_at" in fields and has_new_ink(d):
-                changes.append(InkChange(d.doc_id, d.title, d.location, len(changed_page_ids(d)), t))
-        return changes
-
-    async def document_status(self, doc_id: str) -> list[dict[str, Any]]:
-        """Where each part of a doc is on the tablet and whether it has ink not yet pulled, checked now."""
-        docs = self._docs(doc_id)
-        await self.check_ink(docs)
-        return [await self._status(d, page_numbers=True) for d in docs]
-
-    async def list_documents(self, changed_only: bool = False, limit: int = 20) -> list[dict[str, Any]]:
-        """Tracked docs, most recently active first, checked now for new ink."""
-        await self.check_ink()
-        docs = self.store.recent(limit if not changed_only else 1000)
-        out = [await self._status(d) for d in docs if not changed_only or has_new_ink(d)]
-        return out[:limit]
-
-    async def _status(self, d: Doc, page_numbers: bool = False) -> dict[str, Any]:
-        changed = changed_page_ids(d)
-        item: dict[str, Any] = {
-            "doc_id": d.doc_id,
-            "title": d.title,
-            "status": d.status,
-            "on_tablet": d.removed_at is None and d.rm_uuid is not None,
-            "location": d.location,
-            "has_new_ink": has_new_ink(d),
-            "changed_pages": await self._page_numbers(d, changed) if page_numbers else len(changed),
-            "ink_changed_at": d.ink_changed_at,
-            "pushed_at": d.pushed_at,
-            "pulled_at": d.pulled_at,
-            "interpretation": interpretation_status(d),
-        }
-        if d.status == "failed":
-            item["failure"] = asdict(_failed(d))
-        return item
-
-    async def _page_numbers(self, d: Doc, page_ids: list[str]) -> list[int | str]:
-        """1-based page numbers for page IDs, from the doc's .content (a cached blob)."""
-        if not page_ids:
-            return []
-        try:
-            content = await self.transport.download_file(d.rm_uuid, f"{d.rm_uuid}.content")
-            order = RmDoc(d.rm_uuid, {f"{d.rm_uuid}.content": content}).page_ids()
-        except Exception:
-            log.warning("no page order", extra={"doc_id": d.doc_id}, exc_info=True)
-            return list(page_ids)
-        numbers = {p: i + 1 for i, p in enumerate(order)}
-        return sorted((numbers.get(p, p) for p in page_ids), key=lambda n: (isinstance(n, str), n))
-
-    async def pull_document(self, doc_id: str, force: bool = False) -> list[PulledDoc | FailedDoc]:
-        """Fetch a doc's current ink from wherever it is on the tablet; leaves it there.
-
-        A doc whose ink has not changed since its last pull is not fetched again (unless `force`).
-        Interpretation of what was pulled starts in the background.
-        """
-        docs = self._docs(doc_id)
-        if not docs:
-            raise LookupError(f"no document {doc_id}")
-        out: list[PulledDoc | FailedDoc] = []
-        async with self._poll_lock, self._pull_lock():
-            states = await self.transport.inspect({d.rm_uuid for d in docs if d.rm_uuid})
-            missing = [d.doc_id for d in docs if d.rm_uuid not in states]
-            if missing:
-                raise NotOnTablet(f"{', '.join(missing)} not on the tablet (deleted, trashed or never uploaded)")
-            for d in docs:
-                d = self.store.get(d.doc_id) or d  # as of now, under the lock
-                remote = states[d.rm_uuid]
-                if (not force and d.status == "pulled" and d.ink_pulled == remote.pages
-                        and d.path and d.path.exists()):
-                    if remote.location != d.location:
-                        self._set(d, location=remote.location)
-                    out.append(replace(_pulled(d), new=False))
-                    continue
-                out.append(await self._attempt(remote, d, archive=False))
-        if self.interpreter and any(isinstance(o, PulledDoc) and o.new for o in out):
-            self._spawn(self.interpret_pending())
-        return out
-
-    async def remove_document(self, doc_id: str) -> list[str]:
-        """Move a doc (every part) to the tablet's trash and stop tracking it. Pulled feedback stays."""
-        docs = self._docs(doc_id)
-        if not docs:
-            raise LookupError(f"no document {doc_id}")
-        removed = []
-        for d in docs:
-            if d.rm_uuid and d.removed_at is None:
-                try:
-                    await self.transport.trash(d.rm_uuid)
-                except Exception as e:
-                    if d.rm_uuid in await self.transport.inspect([d.rm_uuid]):
-                        raise
-                    log.info("doc already gone from the tablet", extra={"doc_id": d.doc_id, "error": str(e)})
-            self._set(d, removed_at=d.removed_at or now(), location=None)
-            removed.append(d.doc_id)
-        return removed
-
-    # --- queries ----------------------------------------------------------------------------
-
-    async def list_inbox(self) -> list[dict[str, Any]]:
-        docs = await self.transport.list_folder(self.settings.inbox_folder)
-        return [
-            {"name": d.name, "doc_id": render.id_from_title(d.name), "uuid": d.uuid, "last_modified": d.last_modified}
-            for d in sorted(docs, key=lambda d: -d.last_modified)
-        ]
-
-    def list_returned(self, since: float | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        """Docs pulled or failed since `since`, newest first, with their pull and interpretation state."""
-        out = []
-        for d in self.store.returned(since, limit):
-            item = {
-                "doc_id": d.doc_id,
-                "title": d.title,
-                "status": d.status,
-                "pulled_at": d.pulled_at,
-                "interpretation": interpretation_status(d),
-                "summary": (d.feedback or {}).get("summary"),
-                "marks": len((d.feedback or {}).get("marks", [])),
-                "trilium_url": d.trilium_url,
-            }
-            if d.status == "failed":
-                item["failure"] = asdict(_failed(d))
-            out.append(item)
-        return out
-
-    def get_annotations(self, doc_id: str) -> tuple[list[dict[str, Any]], list[Path]]:
-        """State and feedback for a doc (every part, for split docs) and its annotated strip images.
-
-        A pulled doc has its strips and highlights even before (or without) interpretation; the
-        marks, notes and summary appear once interpretation is done.
-        """
-        out, images = [], []
-        for d in self._docs(doc_id):
-            view = {**(d.feedback or {"doc_id": d.doc_id, "title": d.title}),
-                    "status": d.status, "interpretation": interpretation_status(d)}
-            if d.interpret_status == "failed":
-                view["interpretation_error"] = d.interpret_error
-            if d.status == "failed":
-                view["failure"] = asdict(_failed(d))
-            out.append(view)
-            if d.feedback and d.path and d.path.exists():
-                images += sorted(d.path.glob("strip-*.png"))
-        return out, images
+    async def changes(self, since: int | None = None, *, doc: str | None = None, **options: Any) -> dict[str, Any]:
+        uuid = (await self.library.get(doc, folders=True)).uuid if doc else None
+        return await self.feed.read(since, uuid=uuid, **options)
 
     def prune(self) -> int:
-        """Delete rendered files older than the retention window; feedback stays in the store."""
-        cutoff = now() - self.settings.retention_days * 86400
-        count = 0
-        for d in self.store.older_than(cutoff):
-            if d.path and d.path.exists():
-                shutil.rmtree(d.path, ignore_errors=True)
-            self._set(d, dir=None)
-            count += 1
-        return count
-
-
-@asynccontextmanager
-async def _file_lock(path: Path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        await asyncio.to_thread(fcntl.flock, f, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+        """Drop events and ink versions past the retention window."""
+        return self.store.prune(now() - self.settings.retention_days * 86400)
 
 
 _bridge: InkBridge | None = None

@@ -52,9 +52,8 @@
         metadata: meta(cfg.name) + { labels+: { 'app.kubernetes.io/version': cfg.version } },
         spec: {
           replicas: 1,
-          // One pod at a time: the poll lock is per pod (a rolling update
-          // would briefly run two pollers), and a ReadWriteOnce claim, when
-          // persistent, mounts on one node only.
+          // One pod at a time: SQLite, when used, has one writer pod, and a
+          // ReadWriteOnce claim, when persistent, mounts on one node only.
           strategy: { type: 'Recreate' },
           selector: { matchLabels: labels },
           template: {

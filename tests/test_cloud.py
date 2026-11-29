@@ -17,7 +17,8 @@ from inkbridge.core.cloud import (
     sha256,
 )
 from inkbridge.core.store import SQLiteStore
-from rmfixtures import line, rm_page, sample_pdf
+from fakes import FakeCloud
+from rmfixtures import sample_pdf
 
 
 def test_crc32c_known_vector():
@@ -38,46 +39,6 @@ def test_index_schema3_hash_is_hash_of_entry_hashes():
     data = idx.serialize()
     assert data.splitlines()[0] == b"3"
     assert idx.hash(data) == sha256(bytes.fromhex("22" * 32) + bytes.fromhex("11" * 32))
-
-
-class FakeCloud:
-    """Just enough of the sync15 API: blobs, a generation-checked root, token endpoints."""
-
-    def __init__(self, schema="4"):
-        self.blobs: dict[str, bytes] = {}
-        self.generation = 1
-        empty = Index(schema, []).serialize(".")
-        self.root = sha256(empty) if schema == "4" else Index(schema, []).hash(empty)
-        self.blobs[self.root] = empty
-        self.user_token_calls = 0
-        self.conflict_next = False
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path.endswith("/user/new"):
-            self.user_token_calls += 1
-            return httpx.Response(200, text=f"user-{self.user_token_calls}")
-        assert request.headers["authorization"].startswith("Bearer user-")
-        if path == "/sync/v4/root":
-            return httpx.Response(200, json={"hash": self.root, "generation": self.generation, "schemaVersion": 4})
-        if path == "/sync/v3/root":
-            body = json.loads(request.content)
-            if self.conflict_next or body["generation"] != self.generation:
-                self.conflict_next = False
-                return httpx.Response(412)
-            self.root = body["hash"]
-            self.generation += 1
-            return httpx.Response(200, json={"generation": self.generation})
-        if path.startswith("/sync/v3/files/"):
-            h = path.rsplit("/", 1)[1]
-            if request.method == "PUT":
-                assert request.headers["x-goog-hash"].startswith("crc32c=")
-                self.blobs[h] = request.content
-                return httpx.Response(200)
-            if not request.headers.get("rm-filename"):
-                return httpx.Response(400, text="missing rm-filename")  # the real cloud rejects these too
-            return httpx.Response(200, content=self.blobs[h]) if h in self.blobs else httpx.Response(404)
-        return httpx.Response(404)
 
 
 @pytest.fixture
@@ -386,51 +347,38 @@ async def test_inspect_reports_ink_location_and_trash(cloud):
     assert await t.list_folder("Outbox") == []
 
 
-def _ink(fake, u, pages: dict[str, bytes]):
-    """Set the doc's .rm files to `pages` in a new root, as a tablet sync does."""
-    root = Index.parse(fake.blobs[fake.root])
-    entry = root.get(u)
-    index = Index.parse(fake.blobs[entry.hash])
-    index.entries = [e for e in index.entries if not e.id.endswith(".rm")]
-    for page, rm in pages.items():
-        fake.blobs[sha256(rm)] = rm
-        index.put(Entry(sha256(rm), "0", f"{u}/{page}.rm", 0, len(rm)))
-    data = index.serialize(u)
-    h = index.hash(data)
-    fake.blobs[h] = data
-    root.put(Entry(h, entry.type, u, len(index.entries), 0))
-    data = root.serialize(".")
-    fake.root = sha256(data)
-    fake.blobs[fake.root] = data
+async def test_folders_by_path(cloud):
+    fake, t = cloud
+    u = await t.upload_pdf(sample_pdf(), "Spec", "Work/Notes")
+    assert (await t.inspect([u]))[u].location == "/Work/Notes"
+    notes = await t.ensure_folder("/Work/Notes/")
+    assert await t.ensure_folder("Work/Notes") == notes and await t.ensure_folder("/") == ""
+    assert await t.ensure_folder("Notes") != notes  # a folder of that name at the top level is another one
+    await t.move((await t.inspect([u]))[u], "/")
+    assert (await t.inspect([u]))[u].location == "/"
 
 
-async def test_logs_changed_documents_with_stroke_counts(cloud, caplog):
+async def test_edit_keeps_other_files_and_is_applied_again_after_a_conflict(cloud):
     fake, t = cloud
     u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
-    strokes = [line([(0, i), (10, i)]) for i in range(4)]
-    await t.inspect([u])  # the baseline: nothing is logged for the first listing
-    caplog.set_level("INFO", logger="inkbridge.core.cloud")
+    before = {f.id: f.hash for f in (await t.entries())[1][u][1].entries}
+    calls, written = [], []
+    t.on_write = written.append
 
-    _ink(fake, u, {"page-1": rm_page(strokes[:3])})
-    await t.inspect([u])
-    _ink(fake, u, {"page-1": rm_page(strokes[:2]), "page-2": rm_page(strokes[:1])})
-    await t.inspect([u])
-    await t.inspect([u])  # unchanged root: nothing to log
-    await t.move((await t.inspect([u]))[u], "Outbox")
-    await t.inspect([u])
+    async def change(index, meta):
+        calls.append(meta["visibleName"])
+        return {"visibleName": "New"}, {f"{u}/p1.rm": b"ink"}
 
-    synced = [{k: v for k, v in vars(r).items() if k in DOC_FIELDS} for r in caplog.records if r.msg == "doc synced"]
-    assert synced[0] == {"change": "changed", "rm_uuid": u, "doc_name": "Spec", "location": "/Inbox",
-                         "strokes_added": 3, "strokes_removed": 0, "pages_changed": 1, "pages": "page-1:+3/-0"}
-    assert synced[1] == {"change": "changed", "rm_uuid": u, "doc_name": "Spec", "location": "/Inbox",
-                         "strokes_added": 1, "strokes_removed": 1, "pages_changed": 2,
-                         "pages": "page-1:+0/-1 page-2:+1/-0"}
-    moved = next(c for c in synced[2:] if c["rm_uuid"] == u)
-    assert moved == {"change": "changed", "rm_uuid": u, "doc_name": "Spec", "location": "/Outbox",
-                     "moved_from": "/Inbox", "moved_to": "/Outbox"}
-    assert any(c["change"] == "new" and c["doc_name"] == "Outbox" for c in synced[2:])
-    assert len(synced) == 4
+    fake.conflict_next = True
+    await t.edit(u, change)
+    entry, index, meta = (await t.entries())[1][u]
+    after = {f.id: f.hash for f in index.entries}
+    assert calls == ["Spec", "Spec"] and meta["visibleName"] == "New"
+    assert after[f"{u}.pdf"] == before[f"{u}.pdf"] and after[f"{u}/p1.rm"] == sha256(b"ink")
+    assert entry.hash in written  # so the change feed can tell our writes from the user's
 
+    async def escape(index, meta):
+        return {}, {"other.pdf": b""}
 
-DOC_FIELDS = {"change", "rm_uuid", "doc_name", "location", "strokes_added", "strokes_removed", "pages_changed",
-              "pages", "moved_from", "moved_to"}
+    with pytest.raises(FileNotFoundError):
+        await t.edit(u, escape)
