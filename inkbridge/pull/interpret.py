@@ -15,7 +15,7 @@ from typing import Any
 
 from PIL import Image
 
-from .overlay import PNG_SCALE, OverlayResult, page_text
+from ..document.overlay import PNG_SCALE, OverlayResult, page_text
 
 log = logging.getLogger(__name__)
 

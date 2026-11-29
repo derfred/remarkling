@@ -27,7 +27,7 @@ import httpx
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from .rmdoc import RmDoc
+from ..document.rmdoc import RmDoc
 
 log = logging.getLogger(__name__)
 
@@ -589,7 +589,7 @@ class CloudTransport:
     async def _stroke_ids(self, doc_uuid: str, page: str, h: str | None) -> set:
         if h is None:
             return set()
-        from .scene import stroke_ids
+        from ..document.scene import stroke_ids
 
         return await asyncio.to_thread(stroke_ids, await self.get_blob(h, f"{doc_uuid}/{page}.rm"))
 

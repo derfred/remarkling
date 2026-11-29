@@ -3,10 +3,10 @@ import time
 
 import pytest
 
-from inkbridge import uploads
-from inkbridge.core.sources import Options
-from inkbridge.core.store import SQLiteStore
-from inkbridge.uploads import UploadError, Uploads, token_hash
+from inkbridge.push import uploads
+from inkbridge.push.sources import Options
+from inkbridge.store import SQLiteStore
+from inkbridge.push.uploads import UploadError, Uploads, token_hash
 
 
 @pytest.fixture

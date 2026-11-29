@@ -1,7 +1,7 @@
 import pymupdf
 import pytest
 
-from inkbridge.core.joinpdf import MAX_HEIGHT_PT, join_pages
+from inkbridge.push.joinpdf import MAX_HEIGHT_PT, join_pages
 
 
 def paged_pdf(pages=4, width=595, height=842, header=True, footer=True, background=False, body=None):

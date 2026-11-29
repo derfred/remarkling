@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
-from inkbridge.core.interpret import Interpreter, has_ink, merge_strips, parse_json, strip_ranges
-from inkbridge.core.overlay import overlay
+from inkbridge.pull.interpret import Interpreter, has_ink, merge_strips, parse_json, strip_ranges
+from inkbridge.document.overlay import overlay
 from rmfixtures import line, rm_page, rmdoc, sample_pdf
 
 

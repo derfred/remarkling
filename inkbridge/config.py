@@ -62,6 +62,10 @@ class Settings:
     database_url: str = field(default_factory=lambda: _env("DATABASE_URL"))
     retention_days: int = field(default_factory=lambda: int(_env("RETENTION_DAYS", "30")))
 
+    def doc_dir(self, doc_id: str) -> Path:
+        """Where a document's files are kept."""
+        return self.data_dir / "docs" / doc_id
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "inkbridge.sqlite3"

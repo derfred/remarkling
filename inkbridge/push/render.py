@@ -9,7 +9,6 @@ boxes that must not be cut.
 from __future__ import annotations
 
 import html as html_lib
-import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -23,7 +22,6 @@ PX_PER_MM = 96 / 25.4
 # PDF pages max out at 200 in (~5,080 mm); stay under it.
 HEIGHT_CAP_PX = int(5000 * PX_PER_MM)
 ID_KEY = "/InkBridgeId"
-ID_PATTERN = re.compile(r"\brm-[a-z2-7]{6}(?:\.\d+)?\b")
 
 PRINT_CSS = """
 @page { margin: 0; }
@@ -291,16 +289,6 @@ def passthrough_pdf(pdf: bytes, doc_id: str, title: str) -> bytes:
     finally:
         doc.close()
     return stamp_id(data, doc_id, title)
-
-
-def tablet_title(title: str, doc_id: str, part: int = 0, parts: int = 1) -> str:
-    suffix = f" ({part}/{parts})" if parts > 1 else ""
-    return f"{title}{suffix} · {doc_id}"
-
-
-def id_from_title(name: str) -> str | None:
-    m = ID_PATTERN.search(name)
-    return m.group(0) if m else None
 
 
 def write(path: Path, data: bytes) -> Path:

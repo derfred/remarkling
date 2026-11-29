@@ -5,7 +5,7 @@ import httpx
 import pytest
 from websockets.asyncio.server import serve
 
-from inkbridge.core.cloud import (
+from inkbridge.tablet.cloud import (
     CloudError,
     CloudTransport,
     Entry,
@@ -16,7 +16,7 @@ from inkbridge.core.cloud import (
     RemoteDoc,
     sha256,
 )
-from inkbridge.core.store import SQLiteStore
+from inkbridge.store import SQLiteStore
 from rmfixtures import line, rm_page, sample_pdf
 
 
@@ -409,7 +409,7 @@ async def test_logs_changed_documents_with_stroke_counts(cloud, caplog):
     u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
     strokes = [line([(0, i), (10, i)]) for i in range(4)]
     await t.inspect([u])  # the baseline: nothing is logged for the first listing
-    caplog.set_level("INFO", logger="inkbridge.core.cloud")
+    caplog.set_level("INFO", logger="inkbridge.tablet.cloud")
 
     _ink(fake, u, {"page-1": rm_page(strokes[:3])})
     await t.inspect([u])

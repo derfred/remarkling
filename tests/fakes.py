@@ -7,8 +7,8 @@ import json
 from dataclasses import replace
 from uuid import uuid4
 
-from inkbridge.core.cloud import CloudError, RemoteDoc, pdf_content
-from inkbridge.core.rmdoc import RmDoc
+from inkbridge.tablet.cloud import CloudError, RemoteDoc, pdf_content
+from inkbridge.document.rmdoc import RmDoc
 
 
 class MemoryTransport:

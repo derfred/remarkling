@@ -3,7 +3,8 @@ import shutil
 import pymupdf
 import pytest
 
-from inkbridge.core import render
+from inkbridge.push import render
+from inkbridge.tablet import naming
 from rmfixtures import sample_pdf
 
 
@@ -60,10 +61,10 @@ def test_passthrough_keeps_pages_and_adds_footer():
 
 
 def test_titles_and_ids():
-    assert render.tablet_title("Spec", "rm-abc234") == "Spec · rm-abc234"
-    assert render.tablet_title("Spec", "rm-abc234.2", 2, 3) == "Spec (2/3) · rm-abc234.2"
-    assert render.id_from_title("Spec (2/3) · rm-abc234.2") == "rm-abc234.2"
-    assert render.id_from_title("Random notebook") is None
+    assert naming.tablet_title("Spec", "rm-abc234") == "Spec · rm-abc234"
+    assert naming.tablet_title("Spec", "rm-abc234.2", 2, 3) == "Spec (2/3) · rm-abc234.2"
+    assert naming.id_from_title("Spec (2/3) · rm-abc234.2") == "rm-abc234.2"
+    assert naming.id_from_title("Random notebook") is None
 
 
 def test_markdown_to_html_renders_tables():

@@ -6,8 +6,8 @@ import pymupdf
 import pytest
 from PIL import Image
 
-from inkbridge.core.renderer import PDF_PT_PER_UNIT, PT_PER_UNIT, PageNotFound, Renderer
-from inkbridge.core.rmdoc import RmDoc
+from inkbridge.document.renderer import PDF_PT_PER_UNIT, PT_PER_UNIT, PageNotFound, Renderer
+from inkbridge.document.rmdoc import RmDoc
 from rmfixtures import line, notebook, rm_page, rmdoc, sample_pdf
 
 
@@ -153,8 +153,8 @@ def test_empty_document_has_no_pdf():
 
 from rmscene import scene_items as si  # noqa: E402
 
-from inkbridge.core import pagetext, templates  # noqa: E402
-from inkbridge.core.scene import parse_page  # noqa: E402
+from inkbridge.document import pagetext, templates  # noqa: E402
+from inkbridge.document.scene import parse_page  # noqa: E402
 from rmfixtures import page_text, text_char  # noqa: E402
 
 PS = si.ParagraphStyle

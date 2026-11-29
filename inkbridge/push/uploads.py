@@ -21,10 +21,10 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .core.sources import CLASSES, KINDS, Options
+from .sources import CLASSES, KINDS, Options
 
 if TYPE_CHECKING:
-    from .core.store import Store
+    from ..store import Store
 
 # Expired grants stay this long, as a record of what was uploaded, then are deleted.
 KEEP_S = 7 * 86400
@@ -101,10 +101,3 @@ class Uploads:
     def complete(self, grant: Grant, doc_id: str, result: dict[str, Any]) -> None:
         self.store.upload_done(grant.token_hash, doc_id, result)
         grant.result = result
-
-
-def get_uploads() -> Uploads:
-    from .config import get_settings
-    from .core.pipeline import get_bridge
-
-    return Uploads(get_bridge().store, get_settings().upload_ttl_s)

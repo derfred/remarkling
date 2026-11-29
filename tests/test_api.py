@@ -1,9 +1,10 @@
 import pytest
 from starlette.testclient import TestClient
 
-from inkbridge import config, uploads
-from inkbridge.core import pipeline
-from inkbridge.core.store import SQLiteStore
+from inkbridge import config
+from inkbridge import bridge as bridge_module
+from inkbridge.store import SQLiteStore
+from inkbridge.push.pusher import PushResult
 from fakes import FakeInterpreter, MemoryTransport
 from rmfixtures import line, rm_page, sample_pdf
 
@@ -13,9 +14,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("PUBLIC_URL", "https://ink.test")
     config.get_settings.cache_clear()
-    bridge = pipeline.InkBridge(config.get_settings(), SQLiteStore(":memory:"), MemoryTransport(), FakeInterpreter())
-    monkeypatch.setattr(pipeline, "_bridge", bridge)
-    from inkbridge.api import create_app
+    bridge = bridge_module.InkBridge(config.get_settings(), SQLiteStore(":memory:"), MemoryTransport(), FakeInterpreter())
+    monkeypatch.setattr(bridge_module, "_bridge", bridge)
+    from inkbridge.server.app import create_app
 
     with TestClient(create_app()) as c:
         c.bridge = bridge
@@ -147,10 +148,10 @@ def test_page_previews_share_one_download(client):
 
 
 def _upload_url(ready_selector=None, layout="pages", **kw):
-    from inkbridge.core.sources import Options
+    from inkbridge.push.sources import Options
 
     options = Options(ready_selector=ready_selector, layout=layout)
-    token, _ = uploads.get_uploads().create(**{"title": "Spec", **kw}, options=options)
+    token, _ = bridge_module.get_bridge().uploads.create(**{"title": "Spec", **kw}, options=options)
     return f"/upload/{token}"
 
 
@@ -175,9 +176,9 @@ def test_upload_markdown_and_html(client, monkeypatch):
 
     async def fake_push(title, **kw):
         calls.append((title, kw))
-        return pipeline.PushResult("rm-aaaaaa", title, ["/Inbox/x"])
+        return PushResult("rm-aaaaaa", title, ["/Inbox/x"])
 
-    monkeypatch.setattr(client.bridge, "push_document", fake_push)
+    monkeypatch.setattr(client.bridge.pusher, "push", fake_push)
     assert client.put(_upload_url(kind="markdown"), content="# Hi".encode()).status_code == 200
     r = client.post(_upload_url(kind="html", ready_selector="#done"), content=b"\xef\xbb\xbf<p>x</p>")
     assert r.status_code == 200

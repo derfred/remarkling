@@ -1,9 +1,9 @@
 import pymupdf
 from rmscene import scene_items as si
 
-from inkbridge.core.pens import MIN_WIDTH, draw_stroke, runs
-from inkbridge.core.renderer import Mapping
-from inkbridge.core.scene import parse_page
+from inkbridge.document.pens import MIN_WIDTH, draw_stroke, runs
+from inkbridge.document.renderer import Mapping
+from inkbridge.document.scene import parse_page
 from rmfixtures import line, rm_page
 
 P = si.Pen

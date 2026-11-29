@@ -3,10 +3,10 @@ import pytest
 from starlette.testclient import TestClient
 
 from inkbridge import config
-from inkbridge.core import pipeline
-from inkbridge.core.explorer import CacheSnapshot
-from inkbridge.core.store import Doc, SQLiteStore
-from inkbridge.core.cloud import CACHE_PREFIX, CloudTransport
+from inkbridge import bridge as bridge_module
+from inkbridge.server.explorer import CacheSnapshot
+from inkbridge.store import Doc, SQLiteStore
+from inkbridge.tablet.cloud import CACHE_PREFIX, CloudTransport
 from fakes import FakeInterpreter, MemoryTransport
 from rmfixtures import sample_pdf
 from test_cloud import FakeCloud
@@ -81,7 +81,7 @@ def test_empty_cache():
 @pytest.fixture
 def ui_dir(tmp_path, monkeypatch):
     """A stand-in for the built UI, so these tests need no Node build."""
-    from inkbridge import api
+    from inkbridge.server import app as api
 
     ui = tmp_path / "ui"
     (ui / "assets").mkdir(parents=True)
@@ -96,9 +96,9 @@ def client(filled, ui_dir, tmp_path, monkeypatch):
     store, spec, _ = filled
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     config.get_settings.cache_clear()
-    bridge = pipeline.InkBridge(config.get_settings(), store, MemoryTransport(), FakeInterpreter())
-    monkeypatch.setattr(pipeline, "_bridge", bridge)
-    from inkbridge.api import create_app
+    bridge = bridge_module.InkBridge(config.get_settings(), store, MemoryTransport(), FakeInterpreter())
+    monkeypatch.setattr(bridge_module, "_bridge", bridge)
+    from inkbridge.server.app import create_app
 
     with TestClient(create_app()) as c:
         c.spec = spec
@@ -117,9 +117,9 @@ def test_ui_files(client):
 
 
 def test_ui_not_built(client, ui_dir, monkeypatch):
-    from inkbridge.api import create_app
+    from inkbridge.server.app import create_app
 
-    monkeypatch.setattr("inkbridge.api.UI_DIR", ui_dir / "missing")
+    monkeypatch.setattr("inkbridge.server.app.UI_DIR", ui_dir / "missing")
     with TestClient(create_app()) as c:
         r = c.get("/ui/")
         assert r.status_code == 503 and "npm run build" in r.text
