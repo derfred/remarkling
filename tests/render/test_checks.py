@@ -18,7 +18,7 @@ def footer(y, size=8):
     return (40, y, f"Ink Bridge · {DOC_ID} · Title", size)
 
 
-def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID):
+def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID, cut_at=0):
     """Pages of (x, baseline, text[, size]) -> the facts about a PDF of them. A 4-tuple of numbers is a box."""
     doc = pymupdf.open()
     for texts in pages:
@@ -32,7 +32,8 @@ def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID):
     data = doc.tobytes()
     if doc_id:
         data = render.stamp_id(data, doc_id, "Title")
-    return measure(data, ["page"] * (len(pages) - 1) if cuts is None else cuts, areas, CAP)
+    kinds = ["page"] * (len(pages) - 1) if cuts is None else cuts
+    return measure(data, [render.Cut(cut_at / render.PT_PER_PX, by) for by in kinds], areas, CAP)
 
 
 ONE = [(40, 100, "Some text"), (40, 120, "More text"), footer(380)]
@@ -41,6 +42,7 @@ TWO = ([(40, 100, "First"), (40, 350, "end of first")], [(40, 100, "Second"), fo
 # check -> (value, a layout that passes, a layout that fails)
 EXAMPLES = {
     "pages_match_cuts": [(True, layout(*TWO), layout(*TWO, cuts=[]))],
+    "cuts_where_reported": [(True, layout(*TWO, cut_at=400 - MARGIN), layout(*TWO, cut_at=600))],
     "page_count": [(2, layout(*TWO), layout(ONE)), ({"min": 2}, layout(*TWO), layout(ONE)), ({"max": 1}, layout(ONE), layout(*TWO))],
     "page_width_pt": [({"is": 510, "tol": 1}, layout(ONE), layout(ONE, width=600))],
     "within_height_cap": [(True, layout(ONE, height=750), layout(ONE, height=760))],

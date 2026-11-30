@@ -39,11 +39,10 @@ html, body {
   overflow: visible !important; zoom: 1 !important;
 }
 html {
-  margin: 0 !important; padding: 0 !important; max-width: none !important; width: auto !important;
+  max-width: none !important; width: auto !important;
   background: #fff !important;
 }
 body {
-  margin: 0 !important;
   /* 14 mm left, 24 mm right for writing room, 40 mm bottom for a summary */
   padding: 12mm 24mm 40mm 14mm !important;
   box-sizing: border-box;
@@ -358,11 +357,10 @@ def fit_scale(content_width: float, page_width: float = VIEWPORT_WIDTH_PX) -> fl
     """How much to shrink content `content_width` px wide to fit the page: 1 when it fits.
 
     Printed on a page narrower than itself, Chromium shrinks the content but leaves the page as tall as
-    we asked, measured at full size: the bottom of the page comes out blank and every cut lands in the
-    wrong place. So content that is still too wide after PRINT_CSS let it wrap is printed on a page as
+    we asked, so the bottom of the page comes out blank and every cut lands in the wrong place. So content that is still too wide after PRINT_CSS let it wrap is printed on a page as
     wide as it is, and stack_windows shrinks that page to the tablet's width.
     """
-    return 1.0 if content_width <= page_width + 1 else max(0.1, page_width / content_width)
+    return 1.0 if content_width <= page_width + 1 else page_width / content_width
 
 
 # Viewport units in px. The viewport is the page when printing, whose size follows from the content: what
@@ -446,8 +444,8 @@ def stack_windows(windows: list[bytes], margin_pt: float = CUT_MARGIN_PX * PT_PE
                   width_pt: float | None = None) -> bytes:
     """One-page PDFs of consecutive windows -> one PDF with a page each, with a margin on the side of every cut.
 
-    The margin is added here rather than in the browser, so no content outside a window can end up hidden
-    (and still in the text layer) on a page. With `width_pt`, every window is scaled to that width.
+    The margin is added here rather than in the browser, where it would be filled with the content around
+    the window. With `width_pt`, every window is scaled to that width.
     """
     out = pymupdf.open()
     for i, w in enumerate(windows):
@@ -475,7 +473,8 @@ async def render_tall_pdf(
     height_cap_px: float = HEIGHT_CAP_PX,
 ) -> tuple[bytes, list[Cut], list[dict]]:
     """Render HTML (or a public URL) to one PDF of tall pages, cut where plan_pages says; returns it,
-    the cuts and the answer areas (see place_areas). No page is taller than `height_cap_px`."""
+    the cuts (in px as drawn, so of the content shrunk to fit: see fit_scale) and the answer areas (see
+    place_areas). No page is taller than `height_cap_px`."""
     from playwright.async_api import async_playwright
 
     if (html is None) == (url is None):
@@ -511,11 +510,6 @@ async def render_tall_pdf(
             # for the rounding of page sizes.
             cuts = plan_pages(height, marks, cap=(height_cap_px - 2 * CUT_MARGIN_PX - 3) / scale)
             bounds = [0.0, *(c.at for c in cuts), float(height)]
-            if cuts:
-                # The cuts are ours now: left in, the browser would break there too, pushing the rest
-                # of the content down and out of its window.
-                await page.add_style_tag(content="* { break-before: auto !important; break-after: auto !important; }")
-
             # One box of a size that does not depend on what is in it is never divided between pages. Left to
             # divide it, the browser keeps lines, rows and boxes whole by its own rules: what is on the edge
             # of a window would go to the page after it, which is not printed.
@@ -528,34 +522,29 @@ async def render_tall_pdf(
             )
             windows = []
             for start, end in zip(bounds, bounds[1:]):
-                if len(bounds) > 2:
-                    # Shift the content up and clip it to this window. A negative margin, not a transform:
-                    # printing a translated body, Chromium starts the page a line or two off the window
-                    # (by an amount that changes with the window's height), losing or repeating lines.
-                    await page.evaluate(
-                        """([start, end, height]) => {
-                          const html = document.documentElement.style;
-                          html.setProperty('height', `${end - start}px`, 'important');
-                          html.setProperty('overflow', 'hidden', 'important');
-                          // The page is up to a pixel taller than the window: without the clip, the tips of
-                          // the next line are on it.
-                          document.body.style.setProperty(
-                            'clip-path', `inset(${start}px -100000px ${height - end}px -100000px)`, 'important');
-                          document.body.style.setProperty('margin-top', `${-start}px`, 'important');
-                        }""",
-                        [start, end, height],
-                    )
+                # Shift the content up and clip it to this window.
+                await page.evaluate(
+                    """([start, end, height]) => {
+                      const html = document.documentElement.style;
+                      html.setProperty('height', `${end - start}px`, 'important');
+                      html.setProperty('overflow', 'hidden', 'important');
+                      // The page is up to a pixel taller than the window: without the clip, the tips of
+                      // the next line are on it.
+                      document.body.style.setProperty(
+                        'clip-path', `inset(${start}px -100000px ${height - end}px -100000px)`, 'important');
+                      document.body.style.setProperty('margin-top', `${-start}px`, 'important');
+                    }""",
+                    [start, end, height],
+                )
                 windows.append(await page.pdf(
                     width=f"{VIEWPORT_WIDTH_PX / scale:.2f}px",
                     height=f"{int(end - start) + 1}px",
                     print_background=True,
                     page_ranges="1",
                 ))
-            if len(windows) == 1 and scale == 1:
-                data = windows[0]
-            else:
-                data = stack_windows(windows, width_pt=VIEWPORT_WIDTH_PX * PT_PER_PX)
-            return stamp_id(data, doc_id, title), cuts, place_areas(marks["areas"], bounds, scale)
+            data = stack_windows(windows, width_pt=VIEWPORT_WIDTH_PX * PT_PER_PX)
+            placed = [Cut(c.at * scale, c.by) for c in cuts]
+            return stamp_id(data, doc_id, title), placed, place_areas(marks["areas"], bounds, scale)
         finally:
             await browser.close()
 

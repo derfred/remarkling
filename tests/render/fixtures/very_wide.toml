@@ -1,0 +1,9 @@
+why = "However wide the content is, all of it is on the page: shrinking stopped at a tenth and lost the rest"
+
+[checks]
+text_scale = { min = 0.03, max = 0.04 }
+min_text_pt = false   # too small to read, by far
+min_contrast = false
+right_margin_mm = false
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = '(Left|Right) \d text\.', count = 2 }]

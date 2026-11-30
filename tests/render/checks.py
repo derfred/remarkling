@@ -166,6 +166,18 @@ def pages_match_cuts(layout):
     return [] if n == c + 1 else [f"{n} page(s) for {c} cut(s)"]
 
 
+@flag
+def cuts_where_reported(layout):
+    """Every page before the last is as tall as the content between the cuts around it, and the cut margins."""
+    margin = render.CUT_MARGIN_PX * render.PT_PER_PX
+    out = []
+    for i, (start, end) in enumerate(zip([0.0, *layout.cuts_at_pt], layout.cuts_at_pt)):
+        expected = end - start + (margin if i else 0.0) + margin
+        if i < len(layout.pages) and abs(layout.pages[i].height_pt - expected) > 3:
+            out.append(f"page {i + 1}: {layout.pages[i].height_pt:.0f} pt tall, by its cuts it should be {expected:.0f}")
+    return out
+
+
 @in_range
 def page_count(layout, low, high):
     n = len(layout.pages)

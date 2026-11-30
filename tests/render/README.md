@@ -45,7 +45,7 @@ no longer tells about the others.
 
 | Check | Value |
 |---|---|
-| `pages_match_cuts`, `within_height_cap`, `has_doc_id`, `text_within_page` | `true` |
+| `pages_match_cuts`, `cuts_where_reported`, `within_height_cap`, `has_doc_id`, `text_within_page` | `true` |
 | `no_sliced_lines` (a cut never goes through a line), `footer_not_alone` | `true` |
 | `page_count`, `page_width_pt`, `text_scale` (1 = not shrunk) | a number, `{ min, max }` or `{ is, tol }` |
 | `max_end_whitespace_mm`, `max_cut_whitespace_mm` | most |

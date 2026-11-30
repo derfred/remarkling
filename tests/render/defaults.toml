@@ -2,6 +2,7 @@
 
 [checks]
 pages_match_cuts = true
+cuts_where_reported = true
 page_width_pt = { is = 510, tol = 1 }  # the tablet page: 680 px
 within_height_cap = true
 text_within_page = true

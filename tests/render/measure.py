@@ -74,6 +74,7 @@ class Page:
 class Layout:
     pages: list[Page]
     cuts: list[str]  # the kind of each cut (render.Cut.by)
+    cuts_at_pt: list[float]  # where each cut is said to be, from the top of the content
     areas: list[dict]  # answer areas, as render_tall_pdf returns them (page counted from 0)
     height_cap_pt: float
     doc_id: str | None
@@ -129,17 +130,17 @@ def _page(page: pymupdf.Page) -> Page:
                 top is None or first < top - FOOTER_RULE_PT)
 
 
-def measure(pdf: bytes, cuts: list[str] = (), areas: list[dict] = (),
+def measure(pdf: bytes, cuts: list[render.Cut] = (), areas: list[dict] = (),
             height_cap_px: float = render.HEIGHT_CAP_PX) -> Layout:
     with pymupdf.open(stream=pdf, filetype="pdf") as doc:
         pages = [_page(p) for p in doc]
     with pikepdf.open(io.BytesIO(pdf)) as doc:
         doc_id = str(doc.docinfo[render.ID_KEY]) if render.ID_KEY in doc.docinfo else None
-    return Layout(pages, list(cuts), list(areas), height_cap_px * render.PT_PER_PX, doc_id)
+    return Layout(pages, [c.by for c in cuts], [c.at * render.PT_PER_PX for c in cuts], list(areas), height_cap_px * render.PT_PER_PX, doc_id)
 
 
 def render_document(path: Path, height_cap_px: float | None = None) -> tuple[bytes, Layout]:
     cap = height_cap_px or render.HEIGHT_CAP_PX
     pdf, cuts, areas = asyncio.run(
         render.render_tall_pdf(DOC_ID, path.stem, html=document_html(path), height_cap_px=cap))
-    return pdf, measure(pdf, [c.by for c in cuts], areas, cap)
+    return pdf, measure(pdf, cuts, areas, cap)
