@@ -143,3 +143,30 @@ def test_a_plan_of_shrunk_content():
 def test_marks_are_those_the_browser_measured():
     with pytest.raises(ValueError, match="gaps"):
         render.Marks.from_page({"height": 1, "gaps": []})
+
+
+def test_obstacles():
+    o = render.Obstacles(lines=[[100, 120], [124, 144], [300, 320]], boxes=[[280, 400], [0, 2000]], cap=1000)
+    assert o.blocks(110) and o.blocks(130) and o.blocks(350)
+    assert not o.blocks(122) and not o.blocks(200)  # between lines; the box taller than a page does not count
+    assert o.clear_above(200, 0) == 200  # already clear
+    assert o.clear_above(130, 0) == 122  # halfway between two lines
+    assert o.clear_above(350, 0) == 280  # the top of the box
+    assert o.clear_above(310, 290) == 300  # nothing clear of the box below 290: clear of the line
+    assert o.clear_above(110, 105) == 110  # nothing at all
+
+
+async def test_content_that_changes_after_it_was_measured_is_logged(caplog):
+    class Page:
+        async def evaluate(self, script, *args):
+            return {"height": 500, "width": 680} if "scrollWidth" in script else None
+
+        async def pdf(self, **kw):
+            return b"pdf"
+
+    from inkbridge.push.render.page import print_windows
+
+    assert await print_windows(Page(), render.Marks(500), render.PagePlan(500)) == [b"pdf"]
+    assert not caplog.records
+    await print_windows(Page(), render.Marks(400), render.PagePlan(400))
+    assert "changed after it was measured" in caplog.text

@@ -14,7 +14,7 @@ CUT_RANKS = ("prefer", "h2", "h3", "gap")
 
 @dataclass
 class Marks:
-    """What the browser measured of the content (js/marks.js), in px from its top left."""
+    """What the browser measured of the content (js/marks.js, js/extent.js), in px from its top left."""
 
     height: float
     width: float = VIEWPORT_WIDTH_PX
@@ -33,19 +33,68 @@ class Marks:
     def from_page(cls, measured: dict) -> Marks:
         names = {f.name for f in fields(cls)}
         if names != set(measured):
-            raise ValueError(f"js/marks.js and Marks differ: {sorted(names ^ set(measured))}")
+            raise ValueError(f"what the browser measured and Marks differ: {sorted(names ^ set(measured))}")
         return cls(**measured)
 
 
-def _merged(intervals: list[list[float]]) -> list[tuple[float, float]]:
-    """The intervals, in order, with those that overlap made one."""
-    out: list[tuple[float, float]] = []
-    for a, b in sorted(map(tuple, intervals)):
-        if out and a < out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], b))
-        else:
-            out.append((a, b))
-    return out
+class Obstacles:
+    """What cuts should not go through: lines of text, and boxes to keep whole."""
+
+    EPS = 1.0
+    LEADING = 12  # px: gaps between lines up to this are cut halfway
+
+    def __init__(self, lines: list[list[float]], boxes: list[list[float]], cap: float):
+        self.cap = cap
+        self.boxes = [(a, b) for a, b in boxes if b - a < cap]  # a taller one has to be cut
+        self.lines: list[tuple[float, float]] = []  # in order, those that overlap made one
+        for a, b in sorted(map(tuple, lines)):
+            if self.lines and a < self.lines[-1][1]:
+                self.lines[-1] = (self.lines[-1][0], max(self.lines[-1][1], b))
+            else:
+                self.lines.append((a, b))
+        self.tops = [a for a, _ in self.lines]
+
+    def _line_from_above(self, y: float) -> tuple[float, float] | None:
+        """The last line that begins above y."""
+        i = bisect_left(self.tops, y) - 1
+        return self.lines[i] if i >= 0 else None
+
+    def _boxes_at(self, y: float) -> list[tuple[float, float]]:
+        return [(a, b) for a, b in self.boxes if a + self.EPS < y < b - self.EPS]
+
+    def blocks(self, y: float) -> bool:
+        line = self._line_from_above(y)
+        # Lines that overlap all down the page say nothing about where to cut it.
+        in_line = line and line[0] + self.EPS < y < line[1] - self.EPS and line[1] - line[0] < self.cap / 2
+        return bool(in_line or self._boxes_at(y))
+
+    def clear_above(self, y: float, start: float) -> float:
+        """The lowest place to cut, down to y: clear of lines and boxes; if there is none below `start`, of
+        lines; or else y."""
+        for keep_boxes in (True, False):
+            found = self._climb(y, start, keep_boxes)
+            if found is not None:
+                return found
+        return y
+
+    def _climb(self, limit: float, start: float, keep_boxes: bool) -> float | None:
+        y = limit
+        while y > start + self.EPS:
+            over = [a for a, _ in self._boxes_at(y)] if keep_boxes else []
+            line = self._line_from_above(y)
+            if line and y < line[1]:
+                over.append(line[0])
+            if not over:
+                return self._into_leading(y, line, start) if y < limit else y
+            y = min(over)
+        return None
+
+    def _into_leading(self, y: float, above: tuple[float, float] | None, start: float) -> float:
+        """Halfway from the top of a line up to the one above, where one ends and the next begins; on a whole
+        px, which is where the browser draws letters."""
+        if not above or above[1] <= start or y - above[1] >= self.LEADING:
+            return y
+        return min(y, float(ceil((y + above[1]) / 2)))
 
 
 def plan_cuts(marks: Marks, cap: float) -> list[Cut]:
@@ -57,66 +106,24 @@ def plan_cuts(marks: Marks, cap: float) -> list[Cut]:
     taller than a page. With no mark at all the page is cut at the cap, moved up to the top of an avoid box it
     would cut through, and in any case to between two lines of text.
     """
-    eps = 1.0
-    avoid = [(a, b) for a, b in marks.avoid if b - a < cap]
-    lines = _merged(marks.lines)
-    tops = [a for a, _ in lines]
+    eps = Obstacles.EPS
+    obstacles = Obstacles(marks.lines, marks.avoid, cap)
 
-    def line_at(o: float) -> tuple[float, float] | None:
-        i = bisect_left(tops, o) - 1
-        return lines[i] if i >= 0 and o < lines[i][1] else None
-
-    def inside(o: float) -> bool:
-        line = line_at(o)
-        if line and line[0] + eps < o < line[1] - eps and line[1] - line[0] < cap / 2:
-            return True
-        return any(a + eps < o < b - eps for a, b in avoid)
-
-    def clear(limit: float, start: float, boxes: list[tuple[float, float]]) -> float | None:
-        """The lowest place down to `limit` that is in no line and none of the boxes, if there is one after `start`."""
-        o = limit
-        while o > start + eps:
-            over = [a for a, b in boxes if a + eps < o < b - eps]
-            if line := line_at(o):
-                over.append(line[0])
-            if not over:
-                # Halfway up to the line above, where one ends and the next begins.
-                i = bisect_left(tops, o) - 1
-                above = lines[i][1] if i >= 0 else start
-                if o < limit and above > start and o - above < 12:
-                    # On a whole px, which is where the browser draws letters.
-                    o = min(o, float(ceil((o + above) / 2)))
-                return o
-            o = min(over)
+    def best_mark(top: float, limit: float) -> Cut | None:
+        for kind in CUT_RANKS:
+            found = [y for y in getattr(marks, kind) if top + eps < y < limit and not obstacles.blocks(y)]
+            if found:
+                return Cut(max(found), kind)
         return None
 
-    def forced(limit: float, start: float) -> float:
-        for boxes in (avoid, []):
-            o = clear(limit, start, boxes)
-            if o is not None and o > start + eps:
-                return o
-        return limit
-
-    def fits(o: float, start: float, end: float) -> bool:
-        return start + eps < o < end - eps and not inside(o)
-
-    hard = sorted({o for o in marks.hard if eps < o < marks.height - eps})
+    hard = sorted({y for y in marks.hard if eps < y < marks.height - eps})
     cuts: list[Cut] = []
     start = 0.0
     for end in [*hard, marks.height]:
         while end - start > cap:
             limit = start + cap
-            pick = None
-            for lo in (start + cap / 2, start):
-                for kind in CUT_RANKS:
-                    found = [o for o in getattr(marks, kind) if fits(o, max(lo, start), limit + eps)]
-                    if found:
-                        pick = Cut(max(found), kind)
-                        break
-                if pick:
-                    break
-            if pick is None:
-                pick = Cut(forced(limit, start), "cap")
+            pick = (best_mark(start + cap / 2, limit) or best_mark(start, limit)
+                    or Cut(obstacles.clear_above(limit, start), "cap"))
             cuts.append(pick)
             start = pick.at
         if end < marks.height:
