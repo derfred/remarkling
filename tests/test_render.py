@@ -1,4 +1,5 @@
 import pymupdf
+import pytest
 
 from inkbridge.push import render
 from inkbridge.tablet import naming
@@ -6,7 +7,7 @@ from rmfixtures import sample_pdf
 
 
 def cuts(height, cap=1000, **marks):
-    return [(c.at, c.by) for c in render.plan_pages(height, marks, cap=cap)]
+    return [(c.at, c.by) for c in render.plan_cuts(render.Marks(height, **marks), cap)]
 
 
 def test_short_content_is_one_page():
@@ -61,7 +62,7 @@ def test_answer_areas_are_placed_on_their_pages():
     areas = [{"name": "F1", "rect": [10, 100, 110, 200]}, {"name": "F2", "rect": [10, 900, 110, 1100]},
              {"name": "", "rect": [0, 0, 1, 1]}]
     m = render.CUT_MARGIN_PX * 0.75
-    assert render.place_areas(areas, [0.0, 1000.0, 1500.0]) == [
+    assert render.place_areas(areas, render.PagePlan(1500, [render.Cut(1000.0, "cap")])) == [
         {"name": "F1", "page": 0, "rect": [7.5, 75.0, 82.5, 150.0]},
         {"name": "F2", "page": 0, "rect": [7.5, 675.0, 82.5, 750.0]},
         {"name": "F2", "page": 1, "rect": [7.5, m, 82.5, m + 75.0]},
@@ -92,10 +93,12 @@ def _window(text: str, height: float) -> bytes:
 
 
 def test_stack_windows_makes_one_pdf_with_margins_at_the_cuts():
-    out = pymupdf.open(stream=render.stack_windows([_window("one", 300), _window("two", 200), _window("three", 100)], 30),
+    plan = render.PagePlan(600, [render.Cut(300, "cap"), render.Cut(500, "cap")])
+    out = pymupdf.open(stream=render.stack_windows([_window("one", 300), _window("two", 200), _window("three", 100)], plan),
                        filetype="pdf")
     assert out.page_count == 3
-    assert [round(p.rect.height) for p in out] == [330, 260, 130]  # first: below only, last: above only
+    margin = render.CUT_MARGIN_PX * render.PT_PER_PX
+    assert [p.rect.height for p in out] == pytest.approx([300 + margin, 200 + 2 * margin, 100 + margin])
     assert [p.get_text().strip() for p in out] == ["one", "two", "three"]
     assert out[1].search_for("two")[0].y0 > 30  # the content sits below the top margin
 
@@ -126,3 +129,44 @@ def test_freeze_css():
     out = " ".join(render.freeze_css(css, {"(max-width: 600px)": False, "print": True}).split())
     assert out == (".h-50vh, .h-\\[50vh\\] { height: 450px; margin: -90px calc(1px + 3.4px) } p { width: 3vhx } "
                    "@media not all { a { top: 0 } } @media all { b { top: 0 } }")
+
+
+def test_a_plan_of_shrunk_content():
+    plan = render.PagePlan(2000, [render.Cut(1200, "h2")], scale=0.5)
+    assert plan.print_width_px == 1360
+    assert plan.windows == [(0.0, 1200), (1200, 2000.0)]
+    assert plan.cuts_mm() == pytest.approx([1200 / 2 / render.PX_PER_MM])
+    margin = render.CUT_MARGIN_PX * render.PT_PER_PX
+    assert plan.place([100, 1100, 200, 1300]) == [(0, [37.5, 412.5, 75.0, 450.0]), (1, [37.5, margin, 75.0, margin + 37.5])]
+
+
+def test_marks_are_those_the_browser_measured():
+    with pytest.raises(ValueError, match="gaps"):
+        render.Marks.from_page({"height": 1, "gaps": []})
+
+
+def test_obstacles():
+    o = render.Obstacles(lines=[[100, 120], [124, 144], [300, 320]], boxes=[[280, 400], [0, 2000]], cap=1000)
+    assert o.blocks(110) and o.blocks(130) and o.blocks(350)
+    assert not o.blocks(122) and not o.blocks(200)  # between lines; the box taller than a page does not count
+    assert o.clear_above(200, 0) == 200  # already clear
+    assert o.clear_above(130, 0) == 122  # halfway between two lines
+    assert o.clear_above(350, 0) == 280  # the top of the box
+    assert o.clear_above(310, 290) == 300  # nothing clear of the box below 290: clear of the line
+    assert o.clear_above(110, 105) == 110  # nothing at all
+
+
+async def test_content_that_changes_after_it_was_measured_is_logged(caplog):
+    class Page:
+        async def evaluate(self, script, *args):
+            return {"height": 500, "width": 680} if "scrollWidth" in script else None
+
+        async def pdf(self, **kw):
+            return b"pdf"
+
+    from inkbridge.push.render.page import print_windows
+
+    assert await print_windows(Page(), render.Marks(500), render.PagePlan(500)) == [b"pdf"]
+    assert not caplog.records
+    await print_windows(Page(), render.Marks(400), render.PagePlan(400))
+    assert "changed after it was measured" in caplog.text

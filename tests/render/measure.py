@@ -130,17 +130,17 @@ def _page(page: pymupdf.Page) -> Page:
                 top is None or first < top - FOOTER_RULE_PT)
 
 
-def measure(pdf: bytes, cuts: list[render.Cut] = (), areas: list[dict] = (),
+def measure(pdf: bytes, plan: render.PagePlan, areas: list[dict] = (),
             height_cap_px: float = render.HEIGHT_CAP_PX) -> Layout:
     with pymupdf.open(stream=pdf, filetype="pdf") as doc:
         pages = [_page(p) for p in doc]
     with pikepdf.open(io.BytesIO(pdf)) as doc:
         doc_id = str(doc.docinfo[render.ID_KEY]) if render.ID_KEY in doc.docinfo else None
-    return Layout(pages, [c.by for c in cuts], [c.at * render.PT_PER_PX for c in cuts], list(areas), height_cap_px * render.PT_PER_PX, doc_id)
+    return Layout(pages, [c.by for c in plan.cuts], [plan.to_pt(c.at) for c in plan.cuts], list(areas), height_cap_px * render.PT_PER_PX, doc_id)
 
 
 def render_document(path: Path, height_cap_px: float | None = None) -> tuple[bytes, Layout]:
     cap = height_cap_px or render.HEIGHT_CAP_PX
-    pdf, cuts, areas = asyncio.run(
+    rendered = asyncio.run(
         render.render_tall_pdf(DOC_ID, path.stem, html=document_html(path), height_cap_px=cap))
-    return pdf, measure(pdf, cuts, areas, cap)
+    return rendered.pdf, measure(rendered.pdf, rendered.plan, rendered.areas, cap)

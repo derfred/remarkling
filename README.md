@@ -48,7 +48,7 @@ inkbridge/
   push/            # the push pipeline: content in, a document on the tablet out
     pusher.py      # Pusher: record, upload, undo; adding pages
     sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), options, type detection
-    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, answer areas
+    render/        # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, answer areas
     joinpdf.py     # a PDF's pages joined into tall ones, on request
     addpages.py    # pages added at the end of a document
     uploads.py     # one-time upload URLs, grants in the store (create_upload -> PUT /upload/<token>)
@@ -442,7 +442,7 @@ and 409 while its push is running.
 Markdown, HTML and URLs render to one tall page up to 5,000 mm (a PDF page can be at most 200 in).
 Longer content continues on more tall pages **of the same PDF**, so it stays one doc on the tablet
 under one doc ID. Each page that starts or ends at a cut gets a 12 mm margin there. Where to cut
-(`render.plan_pages`), from what the page carries:
+(`render.plan_cuts`), from what the page carries:
 
 | in the HTML | effect |
 |---|---|

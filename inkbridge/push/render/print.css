@@ -1,0 +1,32 @@
+@page { margin: 0 !important; size: auto !important; }
+* { page: auto !important; }  /* a named page is a page break, and another size */
+/* The page is as tall as the content, so nothing may be as tall as the page. Not height: auto: without a
+   doctype that makes the body fill the window. */
+html, body {
+  height: fit-content !important; min-height: 0 !important; max-height: none !important;
+  overflow: visible !important; zoom: 1 !important;
+}
+html {
+  max-width: none !important; width: auto !important;
+  background: #fff !important;
+}
+body {
+  /* 14 mm left, 24 mm right for writing room, 40 mm bottom for a summary */
+  padding: 12mm 24mm 40mm 14mm !important;
+  box-sizing: border-box;
+  max-width: none !important;
+  width: 680px !important;
+  background: #fff !important;
+  color: #000;
+  will-change: transform !important;  /* absolute and fixed elements are placed in the body, and cut with it */
+}
+img, svg, video, canvas { max-width: 100%; height: auto; }
+pre { white-space: pre-wrap; word-break: break-word; }
+/* Content wider than the page makes Chromium shrink the whole page to fit when printing, leaving the
+   bottom of a page measured at full size blank. Let long words, identifiers and URLs wrap instead. */
+body { overflow-wrap: break-word; }
+code, a { overflow-wrap: anywhere; }
+.inkbridge-footer {
+  margin-top: 10mm; padding-top: 2mm; border-top: 0.3mm solid #bbb;
+  font: 8pt/1.3 system-ui, sans-serif; color: #888;
+}
