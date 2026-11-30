@@ -1,10 +1,9 @@
-import shutil
-
 import pymupdf
 import pytest
 
 from inkbridge.push import render
 from inkbridge.tablet import naming
+from rendercheck import chromium_available
 from rmfixtures import sample_pdf
 
 
@@ -87,18 +86,7 @@ def test_markdown_to_html_renders_tables():
     assert "<table>" in html and "<h1>T</h1>" in html
 
 
-def _chromium_available() -> bool:
-    try:
-        from playwright._impl._driver import compute_driver_executable  # noqa: F401
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as p:
-            return bool(p.chromium.executable_path) and shutil.os.path.exists(p.chromium.executable_path)
-    except Exception:
-        return False
-
-
-needs_chromium = pytest.mark.skipif(not _chromium_available(), reason="Playwright Chromium not installed")
+needs_chromium = pytest.mark.skipif(not chromium_available(), reason="Playwright Chromium not available")
 
 
 @needs_chromium

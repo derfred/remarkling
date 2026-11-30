@@ -10,3 +10,4 @@ data/
 node_modules/
 # Built from web/ by `npm run build`
 inkbridge/web/
+.render-out/

@@ -37,6 +37,10 @@ body {
 }
 img, svg, video, canvas { max-width: 100%; height: auto; }
 pre { white-space: pre-wrap; word-break: break-word; }
+/* Content wider than the page makes Chromium shrink the whole page to fit when printing, leaving the
+   bottom of a page measured at full size blank. Let long words, identifiers and URLs wrap instead. */
+body { overflow-wrap: break-word; }
+code, a { overflow-wrap: anywhere; }
 .inkbridge-footer {
   margin-top: 10mm; padding-top: 2mm; border-top: 0.3mm solid #bbb;
   font: 8pt/1.3 system-ui, sans-serif; color: #888;
@@ -101,7 +105,11 @@ BREAKS_JS = """
     .filter(el => el.getClientRects().length)
     .map(el => { const r = el.getBoundingClientRect();
                  return {name: el.dataset.answer, rect: [r.left + window.scrollX, y(el), r.right + window.scrollX, bottom(el)]}; });
-  return {height: document.documentElement.scrollHeight, hard, prefer, avoid, gap,
+  // How far the content reaches: not scrollHeight, which is never less than the viewport's height.
+  let reach = bottom(document.body);
+  for (const el of document.body.querySelectorAll('*')) if (el.getClientRects().length) reach = Math.max(reach, bottom(el));
+  const height = Math.ceil(reach);
+  return {height, width: document.documentElement.scrollWidth, hard, prefer, avoid, gap,
           h2: tops('h2'), h3: tops('h3'), areas};
 }
 """
@@ -160,9 +168,10 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
     return cuts
 
 
-def place_areas(areas: list[dict], bounds: list[float]) -> list[dict]:
+def place_areas(areas: list[dict], bounds: list[float], scale: float = 1.0) -> list[dict]:
     """Answer areas (name, rect in px of the whole content) on the pages cut at `bounds`: {name,
-    page (0-based), rect in points}. One that a cut divides is on both pages."""
+    page (0-based), rect in points}. One that a cut divides is on both pages. `scale` is how much the
+    content was shrunk to fit the page width (see fit_scale)."""
     out = []
     for i, (start, end) in enumerate(zip(bounds, bounds[1:])):
         top = CUT_MARGIN_PX if i else 0
@@ -171,8 +180,20 @@ def place_areas(areas: list[dict], bounds: list[float]) -> list[dict]:
             y0, y1 = max(y0, start), min(y1, end)
             if a["name"] and y0 < y1:
                 out.append({"name": a["name"], "page": i,
-                            "rect": [round(v * PT_PER_PX, 2) for v in (x0, y0 - start + top, x1, y1 - start + top)]})
+                            "rect": [round(v * PT_PER_PX, 2) for v in
+                                     (x0 * scale, (y0 - start) * scale + top, x1 * scale, (y1 - start) * scale + top)]})
     return out
+
+
+def fit_scale(content_width: float, page_width: float = VIEWPORT_WIDTH_PX) -> float:
+    """How much to shrink content `content_width` px wide to fit the page: 1 when it fits.
+
+    Printed on a page narrower than itself, Chromium shrinks the content but leaves the page as tall as
+    we asked, measured at full size: the bottom of the page comes out blank and every cut lands in the
+    wrong place. So content that is still too wide after PRINT_CSS let it wrap is printed on a page as
+    wide as it is, and stack_windows shrinks that page to the tablet's width.
+    """
+    return 1.0 if content_width <= page_width + 1 else max(0.1, page_width / content_width)
 
 
 def markdown_to_html(markdown: str, title: str) -> str:
@@ -191,20 +212,23 @@ def footer_html(doc_id: str, title: str) -> str:
     return f"<div class='inkbridge-footer'>{html_lib.escape(text)}</div>"
 
 
-def stack_windows(windows: list[bytes], margin_pt: float = CUT_MARGIN_PX * PT_PER_PX) -> bytes:
+def stack_windows(windows: list[bytes], margin_pt: float = CUT_MARGIN_PX * PT_PER_PX,
+                  width_pt: float | None = None) -> bytes:
     """One-page PDFs of consecutive windows -> one PDF with a page each, with a margin on the side of every cut.
 
     The margin is added here rather than in the browser, so no content outside a window can end up hidden
-    (and still in the text layer) on a page.
+    (and still in the text layer) on a page. With `width_pt`, every window is scaled to that width.
     """
     out = pymupdf.open()
     for i, w in enumerate(windows):
         with pymupdf.open(stream=w, filetype="pdf") as one:
             r = one[0].rect
+            width = width_pt or r.width
+            height = r.height * width / r.width
             top = margin_pt if i else 0.0
             below = margin_pt if i < len(windows) - 1 else 0.0
-            page = out.new_page(width=r.width, height=r.height + top + below)
-            page.show_pdf_page(pymupdf.Rect(0, top, r.width, top + r.height), one, 0)
+            page = out.new_page(width=width, height=height + top + below)
+            page.show_pdf_page(pymupdf.Rect(0, top, width, top + height), one, 0)
     data = out.tobytes(garbage=3, deflate=True)
     out.close()
     return data
@@ -245,8 +269,9 @@ async def render_tall_pdf(
             )
             marks = await page.evaluate(BREAKS_JS)
             height = marks["height"]
+            scale = fit_scale(marks["width"])
             # Pages after a cut get a margin above and below, so they need that much less content.
-            cuts = plan_pages(height, marks, cap=HEIGHT_CAP_PX - 2 * CUT_MARGIN_PX)
+            cuts = plan_pages(height, marks, cap=(HEIGHT_CAP_PX - 2 * CUT_MARGIN_PX) / scale)
             bounds = [0.0, *(c.at for c in cuts), float(height)]
             if cuts:
                 # The cuts are ours now: left in, the browser would break there too, pushing the rest
@@ -256,22 +281,27 @@ async def render_tall_pdf(
             windows = []
             for start, end in zip(bounds, bounds[1:]):
                 if len(bounds) > 2:
-                    # Shift the content up and clip it to this window.
+                    # Shift the content up and clip it to this window. A negative margin, not a transform:
+                    # printing a translated body, Chromium starts the page a line or two off the window
+                    # (by an amount that changes with the window's height), losing or repeating lines.
                     await page.evaluate(
                         """([start, h]) => {
                           document.documentElement.style.cssText = `height:${h}px;overflow:hidden`;
-                          document.body.style.transform = `translateY(${-start}px)`;
+                          document.body.style.setProperty('margin-top', `${-start}px`, 'important');
                         }""",
                         [start, end - start],
                     )
                 windows.append(await page.pdf(
-                    width=f"{VIEWPORT_WIDTH_PX}px",
+                    width=f"{VIEWPORT_WIDTH_PX / scale:.2f}px",
                     height=f"{int(end - start) + 1}px",
                     print_background=True,
                     page_ranges="1",
                 ))
-            data = windows[0] if len(windows) == 1 else stack_windows(windows)
-            return stamp_id(data, doc_id, title), cuts, place_areas(marks["areas"], bounds)
+            if len(windows) == 1 and scale == 1:
+                data = windows[0]
+            else:
+                data = stack_windows(windows, width_pt=VIEWPORT_WIDTH_PX * PT_PER_PX)
+            return stamp_id(data, doc_id, title), cuts, place_areas(marks["areas"], bounds, scale)
         finally:
             await browser.close()
 
