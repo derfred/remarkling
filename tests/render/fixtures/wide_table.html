@@ -1,0 +1,32 @@
+<h1 id="ledger-contract">Ledger Service Contract</h1>
+<p><time datetime="2026-01-05">2026-01-05</time> · <span data-atom="mention">@someone</span></p>
+<p>The shop shows and acts on ledger entries through one contract, <code>LedgerProvider</code>. This fixture has the shape of a Claude Docs HTML export: a fragment with no <code>&lt;html&gt;</code> or <code>&lt;body&gt;</code>, tables whose cells hold long unbreakable identifiers, and code blocks with long lines.</p>
+<h2 id="how">How the contract works</h2>
+<figure data-embed="node/0000-0000"><figcaption>contract sequence · feed, presentation, view, actions, events</figcaption></figure>
+<p>The shop sends the order feed and calls the provider for lists, PDFs and actions.</p>
+<h2 id="calls">1. Calls</h2>
+<table><thead><tr><th>Contract</th><th>Provider endpoint</th><th>Shop call sites</th></tr></thead><tbody>
+<tr><td><code>list_entries</code></td><td><code>GET /api/v1/accounts/:account_number/ledger_entries_with_attachments</code></td><td><code>Accounts::AccountLedgerEntriesController#load_ledger_entries_for_period</code>, <code>Accounts::LedgerEntryAttachmentsSendingsController#index</code>, <code>Reports::BaseReportHelper#ledger_entries</code></td></tr>
+<tr><td><code>get_entry</code></td><td><code>GET /api/v1/ledger_entries/:id?account_number=:account_number</code></td><td><code>find_by_id_and_account_number</code> on the account page, <code>GatewayHandlers::OutboundLedgerEntryNotification</code></td></tr>
+<tr><td><code>get_entry_pdf</code></td><td><code>GET /api/v1/accounts/:account_number/ledger_entries/:id/document.pdf</code></td><td><code>Accounts::LedgerEntryDocumentsController#show_pdf_with_watermark</code></td></tr>
+<tr><td><code>release</code></td><td><code>PATCH /api/v1/ledger_entries/:id/release_for_payment_by_customer</code></td><td><code>Accounts::LedgerEntryReleasesController#create_release_and_notify_contact</code></td></tr>
+<tr><td><code>refuse</code></td><td><code>PATCH /api/v1/ledger_entries/:id/refuse_with_reason_and_comment</code></td><td><code>Accounts::LedgerEntryRefusalsController#create_refusal_and_notify_contact</code></td></tr>
+</tbody></table>
+<h2 id="fields">2. Entry record</h2>
+<table><thead><tr><th>Field</th><th>Type</th><th>Used for</th><th>Today</th></tr></thead><tbody>
+<tr><td><code>id</code></td><td>string</td><td>links, PDF download, actions</td><td><code>id</code></td></tr>
+<tr><td><code>timeline[]</code></td><td><code>{status, at, by}</code></td><td>status history</td><td><code>presented_at/_by</code>, <code>released_at/_by</code>, <code>billed_at/_by</code>, <code>paid_at/_by</code>, <code>cancelled_at/_by</code></td></tr>
+<tr><td><code>total_including_tax_and_rounding_adjustment</code></td><td>decimal</td><td>amount</td><td><code>LedgerEntryRecord#total_including_tax_and_rounding_adjustment_in_account_currency</code></td></tr>
+</tbody></table>
+<h2 id="ops">3. Operations</h2>
+<pre><code># queries
+list_entries(account_ref, viewer)                                        -&gt; [LedgerEntry]
+get_entry(account_ref, entry_ref, viewer)                                -&gt; LedgerEntry
+get_entry_pdf(account_ref, entry_ref, viewer, include_watermark: true)   -&gt; PDF
+# actions
+release(account_ref, entry_ref, actor, comment_for_the_supplier_contact)  -&gt; LedgerEntry
+refuse(account_ref, entry_ref, actor, reason, comment_for_the_supplier)   -&gt; LedgerEntry</code></pre>
+<pre><code>entry.created | entry.status_changed | entry.cancelled   {account_ref, entry_ref, status, at, by, previous_status}</code></pre>
+<h2 id="open">4. Open questions</h2>
+<ul><li><input type="checkbox"> Mail ownership. Who sends the "entry presented" and reminder mails, and who owns their texts?</li></ul>
+<p>END-OF-FIXTURE</p>

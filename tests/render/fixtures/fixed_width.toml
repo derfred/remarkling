@@ -1,0 +1,16 @@
+why = "A block that sets its own width, so nothing can wrap it: the page has to shrink"
+
+[checks]
+page_count = 1
+text_scale = { min = 0.55, max = 0.65 }
+max_end_whitespace_mm = 27  # the bottom padding is shrunk too
+contains = [
+  { text = "Column one", times = 1 },
+  { text = "Column six", times = 1 },
+  { text = "Text after the wide block.", times = 1 },
+  { text = "END-OF-FIXTURE", page = "last", times = 1 },
+]
+
+[known_failure]
+min_text_pt = "the whole page is shrunk to fit the widest block"
+right_margin_mm = "too-wide content runs through the writing margin, and the margin is shrunk too"

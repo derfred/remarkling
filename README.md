@@ -176,6 +176,8 @@ These are assumptions the code makes that only the real tablet and cloud can con
 - **Metadata writes**: that the tablet picks up renames, tags and pins written to `.metadata` and
   `.content` (moves and the trash are known to work).
 - **Fixtures.** Tests use synthetic `.rm` pages built with rmscene (`tests/rmfixtures.py`).
+  Rendering is checked on made-up documents, each with its list of checks, in `tests/render/` (see its
+  README): never a real one.
 
 ## Deploy (M5)
 

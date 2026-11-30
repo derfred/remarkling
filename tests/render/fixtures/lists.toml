@@ -1,0 +1,20 @@
+why = "Nested lists: one block that is taller than a page, with no mark inside it to cut at"
+
+[render]
+height_caps = ["default", 1200, 1700]
+
+[checks]
+contains = [
+  { text = "A task to do", times = 1 },
+  { text = "A task done", times = 1 },
+  { text = "END-OF-FIXTURE", page = "last", times = 1 },
+]
+contains_matches = [
+  { pattern = 'Item \d+\. has', count = 20 },
+  { pattern = 'Nested \d+a\. under', count = 20 },
+  { pattern = 'Deep \d+b\. one', count = 20 },
+  { pattern = 'Deeper \d+c\. and', count = 20 },
+]
+
+[checks_at.default]
+page_count = 1

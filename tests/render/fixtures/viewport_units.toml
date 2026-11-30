@@ -1,0 +1,9 @@
+why = "100vh grew with the page when printing, pushing out what came after it"
+
+[render]
+height_caps = ["default"]
+
+[checks]
+page_count = 1
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = '(Hero|Between|Inline|Full|After) \d+ text\.', count = 14 }]

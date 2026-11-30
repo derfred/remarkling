@@ -1,0 +1,11 @@
+why = "Collapsed content is opened before it is measured: paper has nothing to click"
+
+[checks]
+page_count = 1
+contains = [
+  { text = "Summary line", times = 1 },
+  { text = "Inside the details.", times = 1 },
+  { text = "Inside the hidden tab panel.", times = 1 },
+  { text = "Inside the tab pane.", times = 1 },
+  { text = "END-OF-FIXTURE", page = "last", times = 1 },
+]

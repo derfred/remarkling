@@ -1,0 +1,8 @@
+why = "Margins and transforms the document insists on, and absolute and fixed elements, moved what is on a page"
+
+[render]
+height_caps = ["default", 1100]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ text\.', count = 62 }]

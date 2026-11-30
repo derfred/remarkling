@@ -1,0 +1,38 @@
+why = "Tall table rows and code blocks move to the next page whole"
+
+[render]
+height_caps = ["default", 800, 1100]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [
+  { pattern = 'Row \d+ start', count = 20 },
+  { pattern = 'Row \d+ finish', count = 20 },
+  { pattern = 'code \d+ of block', count = 12 },
+]
+kept_together = [
+  ["Row 1 start", "Row 1 finish"],
+  ["Row 2 start", "Row 2 finish"],
+  ["Row 3 start", "Row 3 finish"],
+  ["Row 4 start", "Row 4 finish"],
+  ["Row 5 start", "Row 5 finish"],
+  ["Row 6 start", "Row 6 finish"],
+  ["Row 7 start", "Row 7 finish"],
+  ["Row 8 start", "Row 8 finish"],
+  ["Row 9 start", "Row 9 finish"],
+  ["Row 10 start", "Row 10 finish"],
+  ["Row 11 start", "Row 11 finish"],
+  ["Row 12 start", "Row 12 finish"],
+  ["Row 13 start", "Row 13 finish"],
+  ["Row 14 start", "Row 14 finish"],
+  ["Row 15 start", "Row 15 finish"],
+  ["Row 16 start", "Row 16 finish"],
+  ["Row 17 start", "Row 17 finish"],
+  ["Row 18 start", "Row 18 finish"],
+  ["Row 19 start", "Row 19 finish"],
+  ["Row 20 start", "Row 20 finish"],
+  ["code 0 of block", "code 11 of block"],
+]
+
+[checks_at.800]
+page_count = { min = 3 }

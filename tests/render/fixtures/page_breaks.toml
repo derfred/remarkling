@@ -1,0 +1,20 @@
+why = "Page breaks in the content make pages, and nothing after one is pushed out of its page"
+
+[checks]
+page_count = 4
+cut_kinds = ["page", "page", "page"]
+contains = [
+  { text = "First page.", page = 1, times = 1 },
+  { text = "Answers", page = 2, times = 1 },
+  { text = "Second page.", page = 2, times = 1 },
+  { text = "Still second.", page = 2, times = 1 },
+  { text = "Third page.", page = 3, times = 1 },
+  { text = "Fourth page.", page = 4, times = 1 },
+  { text = "END-OF-FIXTURE", page = "last", times = 1 },
+]
+not_contains = [
+  { text = "Answers", page = 1 },
+  { text = "First page.", page = 2 },
+  { text = "Third page.", page = 2 },
+  { text = "Still second.", page = 3 },
+]

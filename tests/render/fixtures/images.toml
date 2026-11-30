@@ -1,0 +1,28 @@
+why = "Images fit the page's width and are never cut through, nor is a figure from its caption"
+
+[render]
+height_caps = ["default", 700, 1000, 1400]
+
+[checks]
+contains = [
+  { text = "Oversized top", times = 1 },
+  { text = "Oversized bottom", times = 1 },
+  { text = "END-OF-FIXTURE", times = 1 },
+]
+contains_matches = [{ pattern = '(Before|Between) \d+\.', count = 12 }]
+kept_together = [
+  ["Inline top", "Inline bottom"],
+  ["Embedded top", "Embedded bottom"],
+  ["Oversized top", "Oversized bottom"],
+  ["Figure top", "Figure bottom", "Caption of the figure"],
+]
+max_cut_whitespace_mm = 30  # a cut above an image leaves its line's descent too
+
+[checks_at.default]
+page_count = 1
+
+[checks_at.700]
+page_count = { min = 3 }
+
+[known_failure_at.700]
+footer_not_alone = "the footer is content like any other: a cut may fall just above it"

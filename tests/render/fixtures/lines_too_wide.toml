@@ -1,0 +1,15 @@
+why = "Cuts in many places of a page that is also shrunk: lines were lost or repeated at them"
+
+[render]
+height_caps = [1500, 2000, 2500, 2900]
+
+[checks]
+page_count = { min = 2 }
+text_scale = { min = 0.55, max = 0.65 }
+max_end_whitespace_mm = 27  # the bottom padding is shrunk too
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ of filler text\.', count = 150, each_once = true }]
+
+[known_failure]
+min_text_pt = "the whole page is shrunk to fit the widest block"
+right_margin_mm = "too-wide content runs through the writing margin, and the margin is shrunk too"

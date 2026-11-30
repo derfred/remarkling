@@ -1,0 +1,8 @@
+why = "A document's own @page rules changed the size of the page it was printed on: most of it was lost"
+
+[render]
+height_caps = ["default", 1100]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = '(Plain|Wide) \d+ text\.', count = 60 }]

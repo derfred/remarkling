@@ -1,0 +1,11 @@
+why = "A code block taller than a page has to be cut inside, but between its lines"
+
+[render]
+height_caps = ["default", 1000, 1300]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [{ pattern = 'statement \d+ of the listing', count = 120 }]
+
+[checks_at.1000]
+page_count = { min = 2 }

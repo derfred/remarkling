@@ -1,0 +1,20 @@
+why = "Answer areas are reported where they were drawn, on a page that was shrunk"
+
+[checks]
+page_count = 2
+cut_kinds = ["page"]
+text_scale = { min = 0.55, max = 0.65 }
+max_end_whitespace_mm = 27  # the bottom padding is shrunk too
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [
+  { pattern = 'Line\d+\.', count = 40 },
+  { pattern = 'Filler \d+\.', count = 15 },
+]
+answer_area = [
+  { name = "F4", page = 1, encloses = "answer to F4", height_pt = { min = 42, max = 52 } },
+  { name = "F5", page = 1, encloses = "answer to F5" },
+  { name = "F6", page = 2, encloses = "answer to F6" },
+]
+
+[known_failure]
+min_text_pt = "the whole page is shrunk to fit the widest block"

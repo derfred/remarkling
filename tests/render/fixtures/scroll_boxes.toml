@@ -1,0 +1,9 @@
+why = "What a scrolling box did not show was lost"
+
+[render]
+height_caps = ["default", 1100]
+
+[checks]
+min_text_pt = 6  # the wide table, shrunk to fit its box
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = '(Boxed|Side|Main|Cell) \d+ text\.', count = 69 }]

@@ -1,0 +1,6 @@
+why = "Content under the height cap is one page, exactly as tall as the content"
+
+[checks]
+page_count = 1
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [{ pattern = 'Paragraph \d+ with some text', count = 80 }]

@@ -1,7 +1,4 @@
-import shutil
-
 import pymupdf
-import pytest
 
 from inkbridge.push import render
 from inkbridge.tablet import naming
@@ -87,63 +84,6 @@ def test_markdown_to_html_renders_tables():
     assert "<table>" in html and "<h1>T</h1>" in html
 
 
-def _chromium_available() -> bool:
-    try:
-        from playwright._impl._driver import compute_driver_executable  # noqa: F401
-        from playwright.sync_api import sync_playwright
-
-        with sync_playwright() as p:
-            return bool(p.chromium.executable_path) and shutil.os.path.exists(p.chromium.executable_path)
-    except Exception:
-        return False
-
-
-needs_chromium = pytest.mark.skipif(not _chromium_available(), reason="Playwright Chromium not installed")
-
-
-@needs_chromium
-async def test_render_tall_pdf_is_one_page_as_tall_as_content():
-    paras = "".join(f"<p>Paragraph {i} with some text to fill the line.</p>" for i in range(80))
-    pdf, cut, areas = await render.render_tall_pdf("rm-abc234", "Long", html=f"<html><body><h1>Long</h1>{paras}</body></html>")
-    assert cut == []
-    doc = pymupdf.open(stream=pdf, filetype="pdf")
-    assert doc.page_count == 1
-    assert doc[0].rect.height > 2 * doc[0].rect.width
-    assert read_id(pdf) == "rm-abc234"
-
-
-@needs_chromium
-async def test_page_break_makes_a_second_page_of_one_pdf():
-    html = ("<html><body><h1>Text</h1><p>First page.</p>"
-            "<h2 style='break-before: page'>Answers</h2><p>Second page.</p></body></html>")
-    pdf, cut, areas = await render.render_tall_pdf("rm-abc234", "Two", html=html)
-    assert [c.by for c in cut] == ["page"]
-    doc = pymupdf.open(stream=pdf, filetype="pdf")
-    assert doc.page_count == 2
-    one, two = doc[0].get_text(), doc[1].get_text()
-    assert "First page." in one and "Answers" not in one
-    assert "Answers" in two and "Second page." in two and "First page." not in two
-    assert "rm-abc234" in two  # the footer is on the last page
-    assert read_id(pdf) == "rm-abc234"
-
-
-@needs_chromium
-async def test_long_content_is_cut_at_the_preferred_mark(monkeypatch):
-    monkeypatch.setattr(render, "HEIGHT_CAP_PX", 3000)
-    block = "".join(f"<p>Line {i} of filler text.</p>" for i in range(30))
-    html = (f"<html><body><section><h2>A</h2>{block}</section>"
-            f"<section data-break='prefer'><h3>B</h3>{block}</section>"
-            f"<section><h2>C</h2>{block}</section></body></html>")
-    pdf, cut, areas = await render.render_tall_pdf("rm-abc234", "Long", html=html)
-    assert cut and cut[0].by in ("prefer", "h2")
-    doc = pymupdf.open(stream=pdf, filetype="pdf")
-    assert doc.page_count == len(cut) + 1
-    assert all(p.rect.height <= 3000 * 0.75 + 1 for p in doc)
-    # no line of text is cut in half: every line is on exactly one page
-    text = "".join(p.get_text() for p in doc)
-    assert all(text.count(f"Line {i} of filler text.") == 3 for i in range(30))
-
-
 def _window(text: str, height: float) -> bytes:
     doc = pymupdf.open()
     page = doc.new_page(width=510, height=height)
@@ -160,19 +100,29 @@ def test_stack_windows_makes_one_pdf_with_margins_at_the_cuts():
     assert out[1].search_for("two")[0].y0 > 30  # the content sits below the top margin
 
 
-@needs_chromium
-async def test_answer_areas_are_where_the_browser_drew_them():
-    md = ("# Form\n\nText.\n\n<div data-answer='F4' style='height: 100px; border: 1px solid #000'>Your answer to F4</div>\n\n"
-          "<h2 style='break-before: page'>Next</h2>\n\n<div data-answer='F5'>Your answer to F5</div>\n\n"
-          + "".join(f"Line{i}.\n\n" for i in range(40)))
-    pdf, cuts, areas = await render.render_tall_pdf("rm-abc234", "Form", html=render.markdown_to_html(md, "Form"))
-    assert [(a["name"], a["page"]) for a in areas] == [("F4", 0), ("F5", 1)]
-    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
-        for a in areas:
-            [found] = doc[a["page"]].search_for(f"answer to {a['name']}")
-            x0, y0, x1, y1 = a["rect"]
-            assert x0 - 1 <= found.x0 and found.x1 <= x1 + 1 and y0 - 2 <= found.y0 and found.y1 <= y1 + 2
-        # Nothing is pushed off the page by the browser breaking where we already cut.
-        assert all(f"Line{i}." in doc[1].get_text() for i in range(40))
-        f4 = areas[0]["rect"]
-        assert 74 <= f4[3] - f4[1] <= 90  # 100 px and its border, in points
+def test_cut_at_the_cap_moves_up_to_between_lines():
+    # 20 px lines of text on 24 px; the cap falls inside one of them
+    lines = [[i * 24 + 2, i * 24 + 22] for i in range(100)]
+    [first, *_] = cuts(2400, lines=lines)
+    assert first == (984, "cap")  # halfway between 982 and 986
+    # side by side with other lines: where neither column has one
+    other = [[i * 48 + 10, i * 48 + 36] for i in range(50)]
+    assert cuts(2400, lines=lines + other)[0] == (960, "cap")
+
+
+def test_a_mark_inside_a_line_is_not_cut_at():
+    assert cuts(1500, gap=[800, 900], lines=[[890, 910]])[0] == (800, "gap")
+
+
+def test_lines_that_all_overlap_still_get_a_cut():
+    assert [by for _, by in cuts(2500, lines=[[i * 10, i * 10 + 12] for i in range(250)])] == ["cap", "cap"]
+
+
+def test_freeze_css():
+    css = """/* @media x { */ @page { size: A4; @top-left { content: "x" } } @page:first{margin:0}
+      .h-50vh, .h-\\[50vh\\] { height: 50vh; margin: -10dvh calc(1px + .5vw) } p { width: 3vhx }
+      @media (max-width: 600px) { a { top: 0 } } @media print { b { top: 0 } }"""
+    assert render.media_queries(css) == ["(max-width: 600px)", "print"]
+    out = " ".join(render.freeze_css(css, {"(max-width: 600px)": False, "print": True}).split())
+    assert out == (".h-50vh, .h-\\[50vh\\] { height: 450px; margin: -90px calc(1px + 3.4px) } p { width: 3vhx } "
+                   "@media not all { a { top: 0 } } @media all { b { top: 0 } }")

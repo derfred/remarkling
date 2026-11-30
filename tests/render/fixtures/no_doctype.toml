@@ -1,0 +1,6 @@
+why = "Without a doctype the body fills the window: a blank tail on short documents"
+
+[checks]
+page_count = 1
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ text\.', count = 1 }]
