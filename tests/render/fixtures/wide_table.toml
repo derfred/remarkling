@@ -1,0 +1,32 @@
+why = "Claude Docs export: tables of long identifiers made Chromium shrink the page, leaving a blank tail"
+
+[render]
+height_caps = ["default", 900, 1300]
+
+[checks]
+contains = [
+  { text = "Ledger Service Contract", page = "first", times = 1 },
+  { text = "PATCH /api/v1/ledger_entries/:id/refuse_with_reason_and_comment", times = 1 },
+  { text = "Accounts::LedgerEntryDocumentsController#show_pdf_with_watermark", times = 1 },
+  { text = "LedgerEntryRecord#total_including_tax_and_rounding_adjustment_in_account_currency", times = 1 },
+  { text = "refuse(account_ref, entry_ref, actor, reason, comment_for_the_supplier)", times = 1 },
+  { text = "Mail ownership.", times = 1 },
+  { text = "END-OF-FIXTURE", page = "last", times = 1 },
+]
+kept_together = [
+  ["GET /api/v1/ledger_entries/:id?account_number=:account_number", "GatewayHandlers::OutboundLedgerEntryNotification"],
+  ["PATCH /api/v1/ledger_entries/:id/refuse_with_reason_and_comment", "Accounts::LedgerEntryRefusalsController#create_refusal_and_notify_contact"],
+]
+unbroken = ["list_entries"]
+
+[checks_at.default]
+page_count = 1
+
+[checks_at.900]
+page_count = { min = 2 }
+
+[checks_at.1300]
+page_count = { min = 2 }
+
+[known_failure]
+unbroken = "a narrow column breaks even short identifiers mid-word"

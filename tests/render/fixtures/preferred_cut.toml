@@ -1,0 +1,12 @@
+why = "Too-long content is cut at the marks it carries, never through a line"
+
+[render]
+height_caps = [1800, 3000]
+
+[checks]
+page_count = { min = 2 }
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [{ pattern = '[ABC] line \d+ of filler text\.', count = 90 }]
+
+[checks_at.3000]
+cut_kinds = [["prefer", "h2"]]

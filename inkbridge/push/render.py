@@ -242,9 +242,10 @@ async def render_tall_pdf(
     url: str | None = None,
     ready_selector: str | None = None,
     timeout_ms: int = 30_000,
+    height_cap_px: float = HEIGHT_CAP_PX,
 ) -> tuple[bytes, list[Cut], list[dict]]:
     """Render HTML (or a public URL) to one PDF of tall pages, cut where plan_pages says; returns it,
-    the cuts and the answer areas (see place_areas)."""
+    the cuts and the answer areas (see place_areas). No page is taller than `height_cap_px`."""
     from playwright.async_api import async_playwright
 
     if (html is None) == (url is None):
@@ -271,7 +272,7 @@ async def render_tall_pdf(
             height = marks["height"]
             scale = fit_scale(marks["width"])
             # Pages after a cut get a margin above and below, so they need that much less content.
-            cuts = plan_pages(height, marks, cap=(HEIGHT_CAP_PX - 2 * CUT_MARGIN_PX) / scale)
+            cuts = plan_pages(height, marks, cap=(height_cap_px - 2 * CUT_MARGIN_PX) / scale)
             bounds = [0.0, *(c.at for c in cuts), float(height)]
             if cuts:
                 # The cuts are ours now: left in, the browser would break there too, pushing the rest

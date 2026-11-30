@@ -1,9 +1,7 @@
 import pymupdf
-import pytest
 
 from inkbridge.push import render
 from inkbridge.tablet import naming
-from rendercheck import chromium_available
 from rmfixtures import sample_pdf
 
 
@@ -86,52 +84,6 @@ def test_markdown_to_html_renders_tables():
     assert "<table>" in html and "<h1>T</h1>" in html
 
 
-needs_chromium = pytest.mark.skipif(not chromium_available(), reason="Playwright Chromium not available")
-
-
-@needs_chromium
-async def test_render_tall_pdf_is_one_page_as_tall_as_content():
-    paras = "".join(f"<p>Paragraph {i} with some text to fill the line.</p>" for i in range(80))
-    pdf, cut, areas = await render.render_tall_pdf("rm-abc234", "Long", html=f"<html><body><h1>Long</h1>{paras}</body></html>")
-    assert cut == []
-    doc = pymupdf.open(stream=pdf, filetype="pdf")
-    assert doc.page_count == 1
-    assert doc[0].rect.height > 2 * doc[0].rect.width
-    assert read_id(pdf) == "rm-abc234"
-
-
-@needs_chromium
-async def test_page_break_makes_a_second_page_of_one_pdf():
-    html = ("<html><body><h1>Text</h1><p>First page.</p>"
-            "<h2 style='break-before: page'>Answers</h2><p>Second page.</p></body></html>")
-    pdf, cut, areas = await render.render_tall_pdf("rm-abc234", "Two", html=html)
-    assert [c.by for c in cut] == ["page"]
-    doc = pymupdf.open(stream=pdf, filetype="pdf")
-    assert doc.page_count == 2
-    one, two = doc[0].get_text(), doc[1].get_text()
-    assert "First page." in one and "Answers" not in one
-    assert "Answers" in two and "Second page." in two and "First page." not in two
-    assert "rm-abc234" in two  # the footer is on the last page
-    assert read_id(pdf) == "rm-abc234"
-
-
-@needs_chromium
-async def test_long_content_is_cut_at_the_preferred_mark(monkeypatch):
-    monkeypatch.setattr(render, "HEIGHT_CAP_PX", 3000)
-    block = "".join(f"<p>Line {i} of filler text.</p>" for i in range(30))
-    html = (f"<html><body><section><h2>A</h2>{block}</section>"
-            f"<section data-break='prefer'><h3>B</h3>{block}</section>"
-            f"<section><h2>C</h2>{block}</section></body></html>")
-    pdf, cut, areas = await render.render_tall_pdf("rm-abc234", "Long", html=html)
-    assert cut and cut[0].by in ("prefer", "h2")
-    doc = pymupdf.open(stream=pdf, filetype="pdf")
-    assert doc.page_count == len(cut) + 1
-    assert all(p.rect.height <= 3000 * 0.75 + 1 for p in doc)
-    # no line of text is cut in half: every line is on exactly one page
-    text = "".join(p.get_text() for p in doc)
-    assert all(text.count(f"Line {i} of filler text.") == 3 for i in range(30))
-
-
 def _window(text: str, height: float) -> bytes:
     doc = pymupdf.open()
     page = doc.new_page(width=510, height=height)
@@ -146,21 +98,3 @@ def test_stack_windows_makes_one_pdf_with_margins_at_the_cuts():
     assert [round(p.rect.height) for p in out] == [330, 260, 130]  # first: below only, last: above only
     assert [p.get_text().strip() for p in out] == ["one", "two", "three"]
     assert out[1].search_for("two")[0].y0 > 30  # the content sits below the top margin
-
-
-@needs_chromium
-async def test_answer_areas_are_where_the_browser_drew_them():
-    md = ("# Form\n\nText.\n\n<div data-answer='F4' style='height: 100px; border: 1px solid #000'>Your answer to F4</div>\n\n"
-          "<h2 style='break-before: page'>Next</h2>\n\n<div data-answer='F5'>Your answer to F5</div>\n\n"
-          + "".join(f"Line{i}.\n\n" for i in range(40)))
-    pdf, cuts, areas = await render.render_tall_pdf("rm-abc234", "Form", html=render.markdown_to_html(md, "Form"))
-    assert [(a["name"], a["page"]) for a in areas] == [("F4", 0), ("F5", 1)]
-    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
-        for a in areas:
-            [found] = doc[a["page"]].search_for(f"answer to {a['name']}")
-            x0, y0, x1, y1 = a["rect"]
-            assert x0 - 1 <= found.x0 and found.x1 <= x1 + 1 and y0 - 2 <= found.y0 and found.y1 <= y1 + 2
-        # Nothing is pushed off the page by the browser breaking where we already cut.
-        assert all(f"Line{i}." in doc[1].get_text() for i in range(40))
-        f4 = areas[0]["rect"]
-        assert 74 <= f4[3] - f4[1] <= 90  # 100 px and its border, in points

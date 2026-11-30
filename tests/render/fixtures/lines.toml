@@ -1,0 +1,9 @@
+why = "Cuts in many places: lines were lost or repeated at them"
+
+[render]
+height_caps = [1500, 2000, 2500, 3000, 4000]
+
+[checks]
+page_count = { min = 2 }
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ of filler text\.', count = 150, each_once = true }]

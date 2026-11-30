@@ -1,0 +1,5 @@
+why = "Pages were never shorter than the 900 px viewport: a blank tail on short documents"
+
+[checks]
+page_count = 1
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
