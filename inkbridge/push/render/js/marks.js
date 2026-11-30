@@ -36,10 +36,6 @@
     .filter(el => el.getClientRects().length)
     .map(el => { const r = el.getBoundingClientRect();
                  return {name: el.dataset.answer, rect: [r.left + window.scrollX, y(el), r.right + window.scrollX, bottom(el)]}; });
-  // How far the content reaches: not scrollHeight, which is never less than the viewport's height.
-  let reach = bottom(document.body);
-  for (const el of document.body.querySelectorAll('*')) if (el.getClientRects().length) reach = Math.max(reach, bottom(el));
-  const height = Math.ceil(reach);
-  return {height, width: document.documentElement.scrollWidth, hard, prefer, avoid, gap, lines,
+  return {hard, prefer, avoid, gap, lines,
           h2: tops('h2'), h3: tops('h3'), areas};
 }
