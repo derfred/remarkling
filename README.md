@@ -48,7 +48,7 @@ inkbridge/
   push/            # the push pipeline: content in, a document on the tablet out
     pusher.py      # Pusher: record, upload, undo; adding pages
     sources.py     # what can be pushed: a Source per kind (markdown, html, url, pdf, rmdoc), options, type detection
-    render.py      # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, answer areas
+    render/        # HTML/MD/URL -> PDF of tall pages (Playwright), cut over 5,000 mm or at page breaks, answer areas
     joinpdf.py     # a PDF's pages joined into tall ones, on request
     addpages.py    # pages added at the end of a document
     uploads.py     # one-time upload URLs, grants in the store (create_upload -> PUT /upload/<token>)
