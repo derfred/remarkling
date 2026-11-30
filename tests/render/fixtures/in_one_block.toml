@@ -1,0 +1,11 @@
+why = "Cuts inside lists, paragraphs, cells and tight lines lost a line or sliced it"
+
+[render]
+height_caps = ["default", 900, 1000, 1150, 1300, 1700]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = '(Title|Item|Word|Left|Right|Tight) \d+ text\.', count = 511 }]
+
+[checks_at.900]
+page_count = { min = 5 }

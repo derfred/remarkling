@@ -1,0 +1,8 @@
+why = "A media query on the size of the page held when printing, but not when measuring"
+
+[render]
+height_caps = ["default", 1100]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ text\.', count = 60 }]

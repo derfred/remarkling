@@ -274,6 +274,16 @@ def no_sliced_lines(layout):
     return out
 
 
+@number
+def min_contrast(layout, least):
+    """No text too faint to read: gray levels (of 255) between it and what is behind it."""
+    out = []
+    for i, p in _pages(layout, None):
+        faint = [s for s in p.spans if s.text.strip() and s.contrast < least]
+        out += [f"page {i}: {len(faint)} text(s) too faint, such as {faint[0].text!r} ({faint[0].contrast})"] if faint else []
+    return out
+
+
 @flag
 def footer_not_alone(layout):
     """The last page has more on it than the footer (images count)."""

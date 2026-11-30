@@ -10,6 +10,7 @@ no_sliced_lines = true
 footer_not_alone = true
 text_scale = { min = 0.98, max = 1.02 }
 min_text_pt = 8
+min_contrast = 60
 max_end_whitespace_mm = 46  # 40 mm bottom padding, and the footer's line height
 max_cut_whitespace_mm = 25  # 12 mm cut margin, and the space between two blocks
 right_margin_mm = 23.5      # 24 mm of writing room, less rounding

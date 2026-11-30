@@ -25,7 +25,8 @@ def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID):
         page = doc.new_page(width=width, height=height)
         for t in texts:
             if isinstance(t[2], str):
-                page.insert_text(t[:2], t[2].replace("·", "·"), fontsize=t[3] if len(t) > 3 else 12)
+                page.insert_text(t[:2], t[2].replace("·", "·"), fontsize=t[3] if len(t) > 3 else 12,
+                                 color=[t[4]] * 3 if len(t) > 4 else 0)
             else:
                 page.draw_rect(pymupdf.Rect(*t))
     data = doc.tobytes()
@@ -57,6 +58,7 @@ EXAMPLES = {
     "text_scale": [({"min": 0.98, "max": 1.02}, layout(ONE), layout([*ONE[:2], footer(380, 5)])),
                    ({"min": 0.98, "max": 1.02}, layout(ONE), layout(ONE[:2]))],
     "min_text_pt": [(9, layout(ONE), layout([*ONE, (40, 200, "tiny", 6)]))],
+    "min_contrast": [(60, layout(ONE), layout([*ONE, (40, 200, "faint", 12, 0.95)]))],
     "no_sliced_lines": [(True, layout(*TWO), layout(TWO[0], [(40, MARGIN + 4, "sliced at the top"), *TWO[1]])),
                         (True, layout(*TWO), layout([*TWO[0], (40, 400 - MARGIN + 5, "sliced at the bottom")], TWO[1]))],
     "footer_not_alone": [(True, layout(*TWO), layout(TWO[0], [footer(380)])),
@@ -161,3 +163,9 @@ def test_default_checks_are_valid():
 def test_blank_is_measured_below_what_is_drawn():
     [page] = layout([(40, 100, 200, 300)]).pages
     assert page.blank_bottom_pt / MM == pytest.approx(100 / MM, abs=1)
+
+
+def test_text_beside_the_footer_is_not_the_footer():
+    [page] = layout([*ONE, (300, 380, "beside it")]).pages
+    assert [s.text for s in page.footer] == [f"Ink Bridge · {DOC_ID} · Title"]
+    assert "beside it" in page.text

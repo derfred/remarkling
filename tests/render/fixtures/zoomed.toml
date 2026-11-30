@@ -1,0 +1,8 @@
+why = "Zoom, margins and widths on html and body threw off the measurements"
+
+[render]
+height_caps = ["default", 1100]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ text\.', count = 60 }]

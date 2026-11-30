@@ -1,0 +1,5 @@
+why = "A dark page was printed on white, its text still light"
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ text', count = 11 }]

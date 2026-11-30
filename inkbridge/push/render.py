@@ -9,22 +9,39 @@ boxes that must not be cut.
 from __future__ import annotations
 
 import html as html_lib
+import logging
+import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import date
+from math import ceil
 
 import pikepdf
 import pymupdf
 from markdown_it import MarkdownIt
 
+log = logging.getLogger(__name__)
+
 VIEWPORT_WIDTH_PX = 680  # ~180 mm
+VIEWPORT_HEIGHT_PX = 900  # what 100vh is
 PX_PER_MM = 96 / 25.4
 # PDF pages max out at 200 in (~5,080 mm); stay under it.
 HEIGHT_CAP_PX = int(5000 * PX_PER_MM)
 ID_KEY = "/InkBridgeId"
 
 PRINT_CSS = """
-@page { margin: 0; }
-html { background: #fff; }
+@page { margin: 0 !important; size: auto !important; }
+* { page: auto !important; }  /* a named page is a page break, and another size */
+/* The page is as tall as the content, so nothing may be as tall as the page. Not height: auto: without a
+   doctype that makes the body fill the window. */
+html, body {
+  height: fit-content !important; min-height: 0 !important; max-height: none !important;
+  overflow: visible !important; zoom: 1 !important;
+}
+html {
+  margin: 0 !important; padding: 0 !important; max-width: none !important; width: auto !important;
+  background: #fff !important;
+}
 body {
   margin: 0 !important;
   /* 14 mm left, 24 mm right for writing room, 40 mm bottom for a summary */
@@ -34,6 +51,7 @@ body {
   width: 680px !important;
   background: #fff !important;
   color: #000;
+  will-change: transform !important;  /* absolute and fixed elements are placed in the body, and cut with it */
 }
 img, svg, video, canvas { max-width: 100%; height: auto; }
 pre { white-space: pre-wrap; word-break: break-word; }
@@ -59,6 +77,17 @@ th, td { border: 0.3mm solid #999; padding: 0.3em 0.5em; text-align: left; verti
 blockquote { margin: 0; padding-left: 1em; border-left: 1mm solid #ccc; color: #444; }
 """
 
+# What must hold of html and body whatever the document's own CSS says: inline, nothing overrides it. With
+# anything above the body, it would not fit its page, and would be moved to the next one whole.
+RESET_JS = """
+() => {
+  const set = (el, props) => { for (const [k, v] of Object.entries(props)) el.style.setProperty(k, v, 'important'); };
+  set(document.documentElement, {margin: '0', padding: '0', border: '0', position: 'static', transform: 'none', display: 'block'});
+  set(document.body, {margin: '0', position: 'relative', inset: 'auto', float: 'none', transform: 'none', zoom: '1',
+                      'clip-path': 'none', 'break-before': 'auto', 'break-after': 'auto'});
+}
+"""
+
 # Open <details>, reveal hidden tab panels and similar collapsed content before measuring.
 EXPAND_JS = """
 () => {
@@ -70,6 +99,91 @@ EXPAND_JS = """
     if (s.display === 'none') el.style.setProperty('display', 'block', 'important');
   });
   document.querySelectorAll('[aria-expanded=false]').forEach(el => el.setAttribute('aria-expanded', 'true'));
+}
+"""
+
+# Scrolling boxes show all they hold: there is no scrolling on paper. One that scrolls sideways has its
+# content shrunk to fit, rather than the whole page (see fit_scale).
+UNSCROLL_JS = """
+() => {
+  const set = (el, k, v) => el.style.setProperty(k, v, 'important');
+  const open = el => {
+    set(el, 'overflow', 'visible'); set(el, 'height', 'auto'); set(el, 'max-height', 'none');
+  };
+  for (const el of document.body.querySelectorAll('*')) {
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') continue;
+    const s = getComputedStyle(el), scrolls = v => v === 'auto' || v === 'scroll';
+    const down = scrolls(s.overflowY) && el.scrollHeight > el.clientHeight + 1;
+    const across = scrolls(s.overflowX) && el.scrollWidth > el.clientWidth + 1;
+    if (!down && !across) continue;
+    if (across) {
+      let zoom = 1;
+      for (let i = 0; i < 4 && el.scrollWidth > el.clientWidth + 1; i++) {
+        zoom *= el.clientWidth / el.scrollWidth;
+        set(el, 'zoom', zoom);
+      }
+    }
+    open(el);
+    // What is around it must not clip it either, nor stay as short as it was.
+    for (let up = el.parentElement; down && up && up !== document.body; up = up.parentElement)
+      if (getComputedStyle(up).overflowY !== 'visible') open(up);
+  }
+}
+"""
+
+# Whether the document is dark, before PRINT_CSS makes its background white.
+IS_DARK_JS = """
+() => [document.body, document.documentElement].some(el => {
+  const [r, g, b, a = 1] = (getComputedStyle(el).backgroundColor.match(/[\\d.]+/g) || []).map(Number);
+  return a > 0.5 && 0.2126 * r + 0.7152 * g + 0.0722 * b < 90;
+})
+"""
+
+# A dark document's text, now on white (or, inheriting black, still in a dark box), in black or white:
+# whichever can be read there. Text over a background image is left alone.
+RECOLOR_JS = """
+() => {
+  const rgba = c => { const [r, g, b, a = 1] = (c.match(/[\\d.]+/g) || [0, 0, 0, 0]).map(Number); return [r, g, b, a]; };
+  const lum = c => c.slice(0, 3).map(v => (v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const over = (c, under) => [0, 1, 2].map(i => c[i] * c[3] + under[i] * (1 - c[3]));
+  const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+  const background = el => {
+    const layers = [];
+    for (let e = el; e && e !== document.documentElement; e = e.parentElement) {
+      const s = getComputedStyle(e);
+      if (s.backgroundImage !== 'none') return null;
+      const c = rgba(s.backgroundColor);
+      if (c[3] > 0) layers.push(c);
+      if (c[3] === 1) break;
+    }
+    return layers.reduceRight((under, c) => over(c, under), [255, 255, 255]);
+  };
+  const change = [];
+  for (const el of [document.body, ...document.body.querySelectorAll('*')]) {
+    if (!Array.from(el.childNodes).some(n => n.nodeType === 3 && n.data.trim())) continue;
+    const bg = background(el);
+    if (bg && contrast(over(rgba(getComputedStyle(el).color), bg), bg) < 4.5)
+      change.push([el, lum(bg) > 0.18 ? '#000' : '#fff']);
+  }
+  for (const [el, color] of change) {
+    el.style.setProperty('transition', 'none', 'important');
+    el.style.setProperty('color', color, 'important');
+  }
+}
+"""
+
+# The media queries in attributes, and the viewport units in style attributes (see freeze_css).
+FREEZE_ATTRIBUTES_JS = """
+([pattern, units]) => {
+  for (const el of document.querySelectorAll('style[media], link[media]'))
+    if (el.media) el.media = matchMedia(el.media).matches ? 'all' : 'not all';
+  const unit = new RegExp(pattern, 'gi');
+  for (const el of document.querySelectorAll('[style]')) {
+    const style = el.getAttribute('style');
+    const fixed = style.replace(unit, (_, n, u) => `${Number(n) * units[u.toLowerCase()]}px`);
+    if (fixed !== style) el.setAttribute('style', fixed);
+  }
 }
 """
 
@@ -94,6 +208,17 @@ BREAKS_JS = """
         || ['IMG', 'SVG', 'CANVAS', 'VIDEO', 'FIGURE', 'TR', 'PRE'].includes(el.tagName.toUpperCase()))
       avoid.push([y(el), bottom(el)]);
   }
+  // Lines of text (and form fields), less what a font leaves free above and below its letters.
+  const lines = [], range = document.createRange();
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    if (!texts.currentNode.data.trim()) continue;
+    range.selectNodeContents(texts.currentNode);
+    for (const r of range.getClientRects())
+      if (r.width && r.height) lines.push([r.top + window.scrollY + r.height * 0.14, r.bottom + window.scrollY - r.height * 0.02]);
+  }
+  for (const el of document.body.querySelectorAll('input, button, select'))
+    if (el.getClientRects().length) lines.push([y(el), bottom(el)]);
   // Gaps between blocks: the children of the body, or of the wrapper the content sits in.
   let box = document.body;
   while (box.children.length === 1 && box.firstElementChild.children.length) box = box.firstElementChild;
@@ -109,7 +234,7 @@ BREAKS_JS = """
   let reach = bottom(document.body);
   for (const el of document.body.querySelectorAll('*')) if (el.getClientRects().length) reach = Math.max(reach, bottom(el));
   const height = Math.ceil(reach);
-  return {height, width: document.documentElement.scrollWidth, hard, prefer, avoid, gap,
+  return {height, width: document.documentElement.scrollWidth, hard, prefer, avoid, gap, lines,
           h2: tops('h2'), h3: tops('h3'), areas};
 }
 """
@@ -124,6 +249,17 @@ class Cut:
     by: str  # "page" (a page break in the content), one of CUT_RANKS, or "cap" (nothing better fit)
 
 
+def _merged(intervals: list[list[float]]) -> list[tuple[float, float]]:
+    """The intervals, in order, with those that overlap made one."""
+    out: list[tuple[float, float]] = []
+    for a, b in sorted(map(tuple, intervals)):
+        if out and a < out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
 def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[Cut]:
     """Where to cut [0, height] into pages: at every page break, and wherever a page would be taller than `cap`.
 
@@ -131,13 +267,47 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
     between blocks), the lowest one of that kind; failing that, at the best mark anywhere on the page. A cut
     never falls inside an `avoid` box (an image, a figure, a break-inside: avoid block) unless the box itself is
     taller than a page. With no mark at all the page is cut at the cap, moved up to the top of an avoid box it
-    would cut through.
+    would cut through, and in any case to between two lines of text.
     """
     eps = 1.0
     avoid = [(a, b) for a, b in marks.get("avoid", []) if b - a < cap]
+    lines = _merged(marks.get("lines", []))
+    tops = [a for a, _ in lines]
+
+    def line_at(o: float) -> tuple[float, float] | None:
+        i = bisect_left(tops, o) - 1
+        return lines[i] if i >= 0 and o < lines[i][1] else None
 
     def inside(o: float) -> bool:
+        line = line_at(o)
+        if line and line[0] + eps < o < line[1] - eps and line[1] - line[0] < cap / 2:
+            return True
         return any(a + eps < o < b - eps for a, b in avoid)
+
+    def clear(limit: float, start: float, boxes: list[tuple[float, float]]) -> float | None:
+        """The lowest place down to `limit` that is in no line and none of the boxes, if there is one after `start`."""
+        o = limit
+        while o > start + eps:
+            over = [a for a, b in boxes if a + eps < o < b - eps]
+            if line := line_at(o):
+                over.append(line[0])
+            if not over:
+                # Halfway up to the line above, where one ends and the next begins.
+                i = bisect_left(tops, o) - 1
+                above = lines[i][1] if i >= 0 else start
+                if o < limit and above > start and o - above < 12:
+                    # On a whole px, which is where the browser draws letters.
+                    o = min(o, float(ceil((o + above) / 2)))
+                return o
+            o = min(over)
+        return None
+
+    def forced(limit: float, start: float) -> float:
+        for boxes in (avoid, []):
+            o = clear(limit, start, boxes)
+            if o is not None and o > start + eps:
+                return o
+        return limit
 
     def fits(o: float, start: float, end: float) -> bool:
         return start + eps < o < end - eps and not inside(o)
@@ -158,8 +328,7 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
                 if pick:
                     break
             if pick is None:
-                tops = [a for a, b in avoid if a < limit < b and a > start + eps]
-                pick = Cut(min(tops) if tops else limit, "cap")
+                pick = Cut(forced(limit, start), "cap")
             cuts.append(pick)
             start = pick.at
         if end < height:
@@ -194,6 +363,67 @@ def fit_scale(content_width: float, page_width: float = VIEWPORT_WIDTH_PX) -> fl
     wide as it is, and stack_windows shrinks that page to the tablet's width.
     """
     return 1.0 if content_width <= page_width + 1 else max(0.1, page_width / content_width)
+
+
+# Viewport units in px. The viewport is the page when printing, whose size follows from the content: what
+# is as tall as the page would make the page taller.
+VIEWPORT_UNITS_PX = {
+    prefix + unit: size / 100
+    for prefix in ("", "s", "l", "d")
+    for unit, size in {"vw": VIEWPORT_WIDTH_PX, "vi": VIEWPORT_WIDTH_PX, "vh": VIEWPORT_HEIGHT_PX, "vb": VIEWPORT_HEIGHT_PX,
+                       "vmin": min(VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX),
+                       "vmax": max(VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX)}.items()
+}
+# In a value, not in a selector: .h-50vh, .h-\\[50vh\\], .h-\\[calc\\(50vh\\)\\]
+_VIEWPORT_UNIT = r"(?<![\w.\\\[#])(?<!\w-)(?<!\\\()(\d*\.?\d+)([sld]?v(?:min|max|[whib]))\b"
+_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+_MEDIA = re.compile(r"@media\b([^{;]*)(?=\{)", re.I)
+_PAGE = re.compile(r"@page\b[^{;]*\{", re.I)
+
+
+def media_queries(css: str) -> list[str]:
+    return [q.strip() for q in _MEDIA.findall(_COMMENT.sub("", css))]
+
+
+def freeze_css(css: str, matches: dict[str, bool]) -> str:
+    """A stylesheet that lays out the same whatever the size of the page: its viewport units in px, its
+    media queries decided (`matches`: query -> whether it holds), its @page rules gone."""
+    css = _COMMENT.sub("", css)
+    css = _MEDIA.sub(lambda m: "@media all " if matches.get(m[1].strip(), True) else "@media not all ", css)
+    css = re.sub(_VIEWPORT_UNIT, lambda m: f"{float(m[1]) * VIEWPORT_UNITS_PX[m[2].lower()]:g}px", css, flags=re.I)
+    out, at = [], 0
+    while m := _PAGE.search(css, at):
+        out.append(css[at:m.start()])
+        depth, at = 1, m.end()  # margin boxes nest in it
+        while depth and at < len(css):
+            depth += {"{": 1, "}": -1}.get(css[at], 0)
+            at += 1
+    return "".join(out) + css[at:]
+
+
+async def freeze_layout(page) -> None:
+    """Make the document lay out when printed as it does now, when it is measured (see freeze_css)."""
+    from playwright.async_api import Error as PlaywrightError
+
+    cdp = await page.context.new_cdp_session(page)  # unlike the page itself, sees stylesheets of other origins
+    sheets: list[str] = []
+    cdp.on("CSS.styleSheetAdded", lambda e: sheets.append(e["header"]["styleSheetId"]))
+    try:
+        await cdp.send("DOM.enable")
+        await cdp.send("CSS.enable")
+        for sheet in list(sheets):
+            try:
+                css = (await cdp.send("CSS.getStyleSheetText", {"styleSheetId": sheet}))["text"]
+                queries = media_queries(css)
+                matches = await page.evaluate("qs => qs.map(q => matchMedia(q).matches)", queries) if queries else []
+                frozen = freeze_css(css, dict(zip(queries, matches)))
+                if frozen != css:
+                    await cdp.send("CSS.setStyleSheetText", {"styleSheetId": sheet, "text": frozen})
+            except PlaywrightError as e:
+                log.warning("stylesheet left as it is: %s", e)
+    finally:
+        await cdp.detach()
+    await page.evaluate(FREEZE_ATTRIBUTES_JS, [_VIEWPORT_UNIT, VIEWPORT_UNITS_PX])
 
 
 def markdown_to_html(markdown: str, title: str) -> str:
@@ -254,7 +484,7 @@ async def render_tall_pdf(
     async with async_playwright() as p:
         browser = await p.chromium.launch()
         try:
-            page = await browser.new_page(viewport={"width": VIEWPORT_WIDTH_PX, "height": 900})
+            page = await browser.new_page(viewport={"width": VIEWPORT_WIDTH_PX, "height": VIEWPORT_HEIGHT_PX})
             await page.emulate_media(media="print", color_scheme="light")
             if url is not None:
                 await page.goto(url, wait_until="networkidle", timeout=timeout_ms)
@@ -262,23 +492,40 @@ async def render_tall_pdf(
                 await page.set_content(html, wait_until="networkidle", timeout=timeout_ms)
             if ready_selector:
                 await page.wait_for_selector(ready_selector, timeout=timeout_ms)
+            await freeze_layout(page)
+            dark = await page.evaluate(IS_DARK_JS)
             await page.add_style_tag(content=PRINT_CSS)
+            await page.evaluate(RESET_JS)
             await page.evaluate("document.fonts.ready")
             await page.evaluate(EXPAND_JS)
+            await page.evaluate(UNSCROLL_JS)
+            if dark:
+                await page.evaluate(RECOLOR_JS)
             await page.evaluate(
                 "(f) => document.body.insertAdjacentHTML('beforeend', f)", footer_html(doc_id, title)
             )
             marks = await page.evaluate(BREAKS_JS)
             height = marks["height"]
             scale = fit_scale(marks["width"])
-            # Pages after a cut get a margin above and below, so they need that much less content.
-            cuts = plan_pages(height, marks, cap=(height_cap_px - 2 * CUT_MARGIN_PX) / scale)
+            # Pages after a cut get a margin above and below, so they need that much less content; and some
+            # for the rounding of page sizes.
+            cuts = plan_pages(height, marks, cap=(height_cap_px - 2 * CUT_MARGIN_PX - 3) / scale)
             bounds = [0.0, *(c.at for c in cuts), float(height)]
             if cuts:
                 # The cuts are ours now: left in, the browser would break there too, pushing the rest
                 # of the content down and out of its window.
                 await page.add_style_tag(content="* { break-before: auto !important; break-after: auto !important; }")
 
+            # One box of a size that does not depend on what is in it is never divided between pages. Left to
+            # divide it, the browser keeps lines, rows and boxes whole by its own rules: what is on the edge
+            # of a window would go to the page after it, which is not printed.
+            await page.evaluate(
+                """h => {
+                  document.body.style.setProperty('height', `${h}px`, 'important');
+                  document.body.style.setProperty('contain', 'size', 'important');
+                }""",
+                height,
+            )
             windows = []
             for start, end in zip(bounds, bounds[1:]):
                 if len(bounds) > 2:
@@ -286,11 +533,17 @@ async def render_tall_pdf(
                     # printing a translated body, Chromium starts the page a line or two off the window
                     # (by an amount that changes with the window's height), losing or repeating lines.
                     await page.evaluate(
-                        """([start, h]) => {
-                          document.documentElement.style.cssText = `height:${h}px;overflow:hidden`;
+                        """([start, end, height]) => {
+                          const html = document.documentElement.style;
+                          html.setProperty('height', `${end - start}px`, 'important');
+                          html.setProperty('overflow', 'hidden', 'important');
+                          // The page is up to a pixel taller than the window: without the clip, the tips of
+                          // the next line are on it.
+                          document.body.style.setProperty(
+                            'clip-path', `inset(${start}px -100000px ${height - end}px -100000px)`, 'important');
                           document.body.style.setProperty('margin-top', `${-start}px`, 'important');
                         }""",
-                        [start, end - start],
+                        [start, end, height],
                     )
                 windows.append(await page.pdf(
                     width=f"{VIEWPORT_WIDTH_PX / scale:.2f}px",

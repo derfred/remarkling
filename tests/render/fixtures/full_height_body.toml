@@ -1,0 +1,8 @@
+why = "A body as tall as the window that clips the rest: lost after a cut"
+
+[render]
+height_caps = ["default", 1100]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", times = 1 }]
+contains_matches = [{ pattern = 'Line \d+ text\.', count = 60 }]

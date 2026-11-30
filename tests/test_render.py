@@ -98,3 +98,31 @@ def test_stack_windows_makes_one_pdf_with_margins_at_the_cuts():
     assert [round(p.rect.height) for p in out] == [330, 260, 130]  # first: below only, last: above only
     assert [p.get_text().strip() for p in out] == ["one", "two", "three"]
     assert out[1].search_for("two")[0].y0 > 30  # the content sits below the top margin
+
+
+def test_cut_at_the_cap_moves_up_to_between_lines():
+    # 20 px lines of text on 24 px; the cap falls inside one of them
+    lines = [[i * 24 + 2, i * 24 + 22] for i in range(100)]
+    [first, *_] = cuts(2400, lines=lines)
+    assert first == (984, "cap")  # halfway between 982 and 986
+    # side by side with other lines: where neither column has one
+    other = [[i * 48 + 10, i * 48 + 36] for i in range(50)]
+    assert cuts(2400, lines=lines + other)[0] == (960, "cap")
+
+
+def test_a_mark_inside_a_line_is_not_cut_at():
+    assert cuts(1500, gap=[800, 900], lines=[[890, 910]])[0] == (800, "gap")
+
+
+def test_lines_that_all_overlap_still_get_a_cut():
+    assert [by for _, by in cuts(2500, lines=[[i * 10, i * 10 + 12] for i in range(250)])] == ["cap", "cap"]
+
+
+def test_freeze_css():
+    css = """/* @media x { */ @page { size: A4; @top-left { content: "x" } } @page:first{margin:0}
+      .h-50vh, .h-\\[50vh\\] { height: 50vh; margin: -10dvh calc(1px + .5vw) } p { width: 3vhx }
+      @media (max-width: 600px) { a { top: 0 } } @media print { b { top: 0 } }"""
+    assert render.media_queries(css) == ["(max-width: 600px)", "print"]
+    out = " ".join(render.freeze_css(css, {"(max-width: 600px)": False, "print": True}).split())
+    assert out == (".h-50vh, .h-\\[50vh\\] { height: 450px; margin: -90px calc(1px + 3.4px) } p { width: 3vhx } "
+                   "@media not all { a { top: 0 } } @media all { b { top: 0 } }")

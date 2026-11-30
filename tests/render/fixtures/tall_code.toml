@@ -9,9 +9,3 @@ contains_matches = [{ pattern = 'statement \d+ of the listing', count = 120 }]
 
 [checks_at.1000]
 page_count = { min = 2 }
-
-[known_failure_at.1000]
-no_sliced_lines = "a cut at the cap inside a tall box falls in the middle of a line, which is drawn only in part"
-
-[known_failure_at.1300]
-no_sliced_lines = "a cut at the cap inside a tall box falls in the middle of a line, which is drawn only in part"

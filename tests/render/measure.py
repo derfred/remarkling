@@ -41,6 +41,7 @@ class Span:
     bbox: tuple[float, float, float, float]
     baseline: float  # y
     line: int  # spans with the same number are on one line
+    contrast: int = 0  # between the lightest and the darkest gray (0-255) where it is drawn
 
 
 @dataclass
@@ -89,9 +90,16 @@ def document_html(path: Path) -> str:
     return render.markdown_to_html(text, path.stem) if path.suffix == ".md" else text
 
 
-def _ink(page: pymupdf.Page) -> tuple[float, float, float]:
+def _contrast(pix: pymupdf.Pixmap, bbox) -> int:
+    """The difference between the darkest and the lightest gray level in the box."""
+    z = INK_DPI / 72
+    x0, y0, x1, y1 = max(int(bbox[0] * z), 0), max(int(bbox[1] * z), 0), min(int(bbox[2] * z) + 1, pix.width), min(int(bbox[3] * z) + 1, pix.height)
+    rows = [pix.samples_mv[y * pix.stride + x0: y * pix.stride + x1] for y in range(y0, y1)] if x1 > x0 else []
+    return max(map(max, rows)) - min(map(min, rows)) if rows else 0
+
+
+def _ink(pix: pymupdf.Pixmap) -> tuple[float, float, float]:
     """(bottom, right, top) of what is drawn on the page, in points."""
-    pix = page.get_pixmap(dpi=INK_DPI, colorspace=pymupdf.csGRAY)
     data, stride = pix.samples, pix.stride
     bottom = next((y + 1 for y in range(pix.height - 1, -1, -1)
                    if min(data[y * stride: y * stride + pix.width]) < WHITE), 0)
@@ -107,10 +115,16 @@ def _page(page: pymupdf.Page) -> Page:
     lines = [line for b in page.get_text("dict", flags=flags, clip=pymupdf.INFINITE_RECT())["blocks"] for line in b.get("lines", [])]
     for n, line in enumerate(lines):
         spans += [Span(s["text"], s["size"], tuple(s["bbox"]), s["origin"][1], n) for s in line["spans"]]
-    # The footer is the last thing in the document: its first line, and what it wraps to below that.
-    top = next((s.bbox[1] for s in spans if s.text.startswith(FOOTER_START)), None)
-    footer = [s for s in spans if top is not None and s.bbox[1] >= top - 1]
-    bottom, right, first = _ink(page)
+    # The footer: its first line, and what it wraps to below that. Not what may be beside it.
+    first_line = next((s for s in spans if s.text.startswith(FOOTER_START)), None)
+    top = first_line.bbox[1] if first_line else None
+    footer = [s for s in spans if first_line and (
+        s.line == first_line.line or (s.bbox[1] > top + 1 and abs(s.size_pt - first_line.size_pt) < 0.1
+                                      and abs(s.bbox[0] - first_line.bbox[0]) < 2))]
+    pix = page.get_pixmap(dpi=INK_DPI, colorspace=pymupdf.csGRAY)
+    for s in spans:
+        s.contrast = _contrast(pix, s.bbox)
+    bottom, right, first = _ink(pix)
     return Page(page.rect.width, page.rect.height, bottom, right, [s for s in spans if s not in footer], footer,
                 top is None or first < top - FOOTER_RULE_PT)
 

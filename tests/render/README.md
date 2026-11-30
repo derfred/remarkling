@@ -49,7 +49,7 @@ no longer tells about the others.
 | `no_sliced_lines` (a cut never goes through a line), `footer_not_alone` | `true` |
 | `page_count`, `page_width_pt`, `text_scale` (1 = not shrunk) | a number, `{ min, max }` or `{ is, tol }` |
 | `max_end_whitespace_mm`, `max_cut_whitespace_mm` | most |
-| `right_margin_mm`, `min_text_pt` (footer aside) | least |
+| `right_margin_mm`, `min_text_pt`, `min_contrast` (the last two: footer aside) | least |
 | `cut_kinds` | `["page", ["prefer", "h2"]]`: each cut's kind, a list where several are fine |
 | `contains` | `[{ text, page, times }]`; `page` (`"first"`, `"last"`, 1...) and `times` optional |
 | `not_contains` | `[{ text, page }]` |
