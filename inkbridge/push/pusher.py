@@ -2,7 +2,7 @@
 
     uploads.py   a one-time URL's bytes  ┐
     routes, MCP, CLI  ...................├─▶ sources.py   what it is, its title, its options
-                                         │      └─ render.py (markdown, HTML, URLs), joinpdf.py (PDFs)
+                                         │      └─ render/ (markdown, HTML, URLs), joinpdf.py (PDFs)
                                          └─▶ Pusher       record, upload, undo on failure
                                                 └─ addpages.py (append_to)
 """

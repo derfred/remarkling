@@ -15,7 +15,7 @@ from inkbridge.push import render
 
 from .measure import DOC_ID, MM, Layout
 
-FOOTER_PT = 8.0  # the footer's font size in render.PRINT_CSS
+FOOTER_PT = 8.0  # the footer's font size in render.print.css
 
 
 @dataclass

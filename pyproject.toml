@@ -33,7 +33,7 @@ build-backend = "setuptools.build_meta"
 include = ["inkbridge*"]
 
 [tool.setuptools.package-data]
-inkbridge = ["server/guide.md", "web/*", "web/assets/*"]  # web: the built UI (web/ at the repo root; see README)
+inkbridge = ["server/guide.md", "web/*", "web/assets/*", "push/render/*.css", "push/render/js/*.js"]  # web: the built UI (web/ at the repo root; see README)
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
