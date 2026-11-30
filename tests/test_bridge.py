@@ -219,7 +219,8 @@ async def test_rendered_kinds_share_the_pipeline(bridge, monkeypatch):
     async def fake_render(base_id, title, *, html=None, url=None, ready_selector=None):
         calls.append((title, html, url, ready_selector))
         cuts = [render.Cut(1000.0, "page"), render.Cut(19000.0, "h2")]
-        return render.stamp_id(paged_pdf(3), base_id, title), cuts, [{"name": "F1", "page": 0, "rect": [0, 0, 9, 9]}]
+        return render.Rendered(render.stamp_id(paged_pdf(3), base_id, title), render.PagePlan(30000.0, cuts),
+                               [{"name": "F1", "page": 0, "rect": [0, 0, 9, 9]}])
 
     monkeypatch.setattr(render, "render_tall_pdf", fake_render)
     md = await bridge.pusher.push(None, markdown="# The Plan\n\n## One\n\n## Two", options=Options(ready_selector="#ok"))

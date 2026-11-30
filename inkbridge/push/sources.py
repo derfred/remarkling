@@ -120,17 +120,18 @@ class Source:
 
 class _Rendered(Source):
     """Content rendered to one document of tall pages: one page, unless it is very long or has page
-    breaks in it (see render.plan_pages)."""
+    breaks in it (see render.plan_cuts)."""
 
     takes = frozenset({"ready_selector"})
 
     async def _render(self, doc_id: str, title: str, options: Options, **content) -> Part:
-        pdf, cuts, areas = await render.render_tall_pdf(
+        rendered = await render.render_tall_pdf(
             doc_id, title, ready_selector=options.ready_selector, **content)
-        layout = {"layout": "tall", "pages": len(cuts) + 1}
-        if cuts:
-            layout["cuts"] = [{"at_mm": round(c.at / render.PX_PER_MM), "by": c.by} for c in cuts]
-        return Part(tablet_title(title, doc_id), pdf_files(pdf), areas=areas, layout=layout)
+        plan = rendered.plan
+        layout = {"layout": "tall", "pages": len(plan.windows)}
+        if plan.cuts:
+            layout["cuts"] = [{"at_mm": round(mm), "by": c.by} for mm, c in zip(plan.cuts_mm(), plan.cuts)]
+        return Part(tablet_title(title, doc_id), pdf_files(rendered.pdf), areas=rendered.areas, layout=layout)
 
 
 @dataclass

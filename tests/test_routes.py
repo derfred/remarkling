@@ -62,7 +62,7 @@ async def test_the_round_trip(client, tablet):
 
 async def test_push_as_json(client, monkeypatch):
     async def fake(base_id, title, **kw):
-        return sample_pdf(), [], []
+        return render.Rendered(sample_pdf(), render.PagePlan(1000), [])
 
     monkeypatch.setattr(render, "render_tall_pdf", fake)
     r = await client.post("/api/docs", json={"markdown": "# The plan\n", "context": {"a": 1}})

@@ -33,7 +33,7 @@ def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID, cu
     if doc_id:
         data = render.stamp_id(data, doc_id, "Title")
     kinds = ["page"] * (len(pages) - 1) if cuts is None else cuts
-    return measure(data, [render.Cut(cut_at / render.PT_PER_PX, by) for by in kinds], areas, CAP)
+    return measure(data, render.PagePlan(0, [render.Cut(cut_at / render.PT_PER_PX, by) for by in kinds]), areas, CAP)
 
 
 ONE = [(40, 100, "Some text"), (40, 120, "More text"), footer(380)]

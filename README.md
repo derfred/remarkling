@@ -442,7 +442,7 @@ and 409 while its push is running.
 Markdown, HTML and URLs render to one tall page up to 5,000 mm (a PDF page can be at most 200 in).
 Longer content continues on more tall pages **of the same PDF**, so it stays one doc on the tablet
 under one doc ID. Each page that starts or ends at a cut gets a 12 mm margin there. Where to cut
-(`render.plan_pages`), from what the page carries:
+(`render.plan_cuts`), from what the page carries:
 
 | in the HTML | effect |
 |---|---|

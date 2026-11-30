@@ -12,7 +12,7 @@ import html as html_lib
 import logging
 import re
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from datetime import date
 from math import ceil
 
@@ -22,12 +22,111 @@ from markdown_it import MarkdownIt
 
 log = logging.getLogger(__name__)
 
+PX_PER_MM = 96 / 25.4
+PT_PER_PX = 72 / 96
+MM_PER_PT = 25.4 / 72
 VIEWPORT_WIDTH_PX = 680  # ~180 mm
 VIEWPORT_HEIGHT_PX = 900  # what 100vh is
-PX_PER_MM = 96 / 25.4
+PAGE_WIDTH_PT = VIEWPORT_WIDTH_PX * PT_PER_PX
 # PDF pages max out at 200 in (~5,080 mm); stay under it.
 HEIGHT_CAP_PX = int(5000 * PX_PER_MM)
+# Page margins added above and below the content of every page after a cut.
+CUT_MARGIN_PX = round(12 * PX_PER_MM)
+ROUNDING_PX = 3  # what the browser may add to the height of a page
 ID_KEY = "/InkBridgeId"
+
+
+@dataclass(frozen=True)
+class Cut:
+    at: float  # px from the top of the content
+    by: str  # "page" (a page break in the content), one of CUT_RANKS, or "cap" (nothing better fit)
+
+
+def content_cap(height_cap_px: float, scale: float) -> float:
+    """How much content (px) a page of that height holds, less the margins of one with a cut above and below."""
+    return (height_cap_px - 2 * CUT_MARGIN_PX - ROUNDING_PX) / scale
+
+
+@dataclass(frozen=True)
+class PagePlan:
+    """Content `height` px tall, shrunk by `scale` to fit the width (see fit_scale), on pages cut at `cuts`.
+
+    The one place that knows where something in the content (px as the browser lays it out) ends up on
+    the pages (points as drawn).
+    """
+
+    height: float
+    cuts: list[Cut] = field(default_factory=list)
+    scale: float = 1.0
+
+    @property
+    def windows(self) -> list[tuple[float, float]]:
+        """The stretch of the content on each page."""
+        bounds = [0.0, *(c.at for c in self.cuts), float(self.height)]
+        return list(zip(bounds, bounds[1:]))
+
+    @property
+    def print_width_px(self) -> float:
+        """The width of the page to print on, which is then scaled to the tablet's."""
+        return VIEWPORT_WIDTH_PX / self.scale
+
+    def margins_pt(self, page: int) -> tuple[float, float]:
+        """Above and below the content of a page: there is one on the side of every cut."""
+        margin = CUT_MARGIN_PX * PT_PER_PX
+        return (margin if page > 0 else 0.0, margin if page < len(self.cuts) else 0.0)
+
+    def to_pt(self, px: float) -> float:
+        """A length of content as drawn."""
+        return px * self.scale * PT_PER_PX
+
+    def cuts_mm(self) -> list[float]:
+        """How far down the content as drawn each cut is."""
+        return [self.to_pt(c.at) * MM_PER_PT for c in self.cuts]
+
+    def place(self, rect: list[float]) -> list[tuple[int, list[float]]]:
+        """Where a rect of the content is drawn: (page from 0, rect in points), on both pages when a cut divides it."""
+        x0, y0, x1, y1 = rect
+        out = []
+        for page, (start, end) in enumerate(self.windows):
+            top, bottom = max(y0, start), min(y1, end)
+            if top < bottom:
+                above = self.margins_pt(page)[0]
+                out.append((page, [self.to_pt(x0), self.to_pt(top - start) + above,
+                                   self.to_pt(x1), self.to_pt(bottom - start) + above]))
+        return out
+
+
+@dataclass
+class Marks:
+    """What the browser measured of the content (BREAKS_JS), in px from its top left."""
+
+    height: float
+    width: float = VIEWPORT_WIDTH_PX
+    # Where to cut: must, then by how good a place it is (see CUT_RANKS).
+    hard: list[float] = field(default_factory=list)
+    prefer: list[float] = field(default_factory=list)
+    h2: list[float] = field(default_factory=list)
+    h3: list[float] = field(default_factory=list)
+    gap: list[float] = field(default_factory=list)
+    # Where not to: [top, bottom] of boxes to keep whole, and of lines of text.
+    avoid: list[list[float]] = field(default_factory=list)
+    lines: list[list[float]] = field(default_factory=list)
+    areas: list[dict] = field(default_factory=list)  # answer areas: {name, rect}
+
+    @classmethod
+    def from_page(cls, measured: dict) -> Marks:
+        names = {f.name for f in fields(cls)}
+        if names != set(measured):
+            raise ValueError(f"BREAKS_JS and Marks differ: {sorted(names ^ set(measured))}")
+        return cls(**measured)
+
+
+@dataclass
+class Rendered:
+    pdf: bytes
+    plan: PagePlan
+    areas: list[dict]  # answer areas: {name, page (from 0), rect in points}
+
 
 PRINT_CSS = """
 @page { margin: 0 !important; size: auto !important; }
@@ -186,10 +285,6 @@ FREEZE_ATTRIBUTES_JS = """
 }
 """
 
-# Page margins added above and below the content of every page after a cut.
-CUT_MARGIN_PX = round(12 * PX_PER_MM)
-PT_PER_PX = 72 / 96
-
 # Where the content may or must be cut, in CSS px from the top of the document (see plan_pages).
 BREAKS_JS = """
 () => {
@@ -242,12 +337,6 @@ BREAKS_JS = """
 CUT_RANKS = ("prefer", "h2", "h3", "gap")
 
 
-@dataclass
-class Cut:
-    at: float
-    by: str  # "page" (a page break in the content), one of CUT_RANKS, or "cap" (nothing better fit)
-
-
 def _merged(intervals: list[list[float]]) -> list[tuple[float, float]]:
     """The intervals, in order, with those that overlap made one."""
     out: list[tuple[float, float]] = []
@@ -259,8 +348,8 @@ def _merged(intervals: list[list[float]]) -> list[tuple[float, float]]:
     return out
 
 
-def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[Cut]:
-    """Where to cut [0, height] into pages: at every page break, and wherever a page would be taller than `cap`.
+def plan_cuts(marks: Marks, cap: float) -> list[Cut]:
+    """Where to cut the content into pages: at every page break, and wherever a page would be taller than `cap`.
 
     A page that is too tall is cut at the best mark in its second half (prefer, then h2, then h3, then a gap
     between blocks), the lowest one of that kind; failing that, at the best mark anywhere on the page. A cut
@@ -269,8 +358,8 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
     would cut through, and in any case to between two lines of text.
     """
     eps = 1.0
-    avoid = [(a, b) for a, b in marks.get("avoid", []) if b - a < cap]
-    lines = _merged(marks.get("lines", []))
+    avoid = [(a, b) for a, b in marks.avoid if b - a < cap]
+    lines = _merged(marks.lines)
     tops = [a for a, _ in lines]
 
     def line_at(o: float) -> tuple[float, float] | None:
@@ -311,16 +400,16 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
     def fits(o: float, start: float, end: float) -> bool:
         return start + eps < o < end - eps and not inside(o)
 
-    hard = sorted({o for o in marks.get("hard", []) if eps < o < height - eps})
+    hard = sorted({o for o in marks.hard if eps < o < marks.height - eps})
     cuts: list[Cut] = []
     start = 0.0
-    for end in [*hard, height]:
+    for end in [*hard, marks.height]:
         while end - start > cap:
             limit = start + cap
             pick = None
             for lo in (start + cap / 2, start):
                 for kind in CUT_RANKS:
-                    found = [o for o in marks.get(kind, []) if fits(o, max(lo, start), limit + eps)]
+                    found = [o for o in getattr(marks, kind) if fits(o, max(lo, start), limit + eps)]
                     if found:
                         pick = Cut(max(found), kind)
                         break
@@ -330,27 +419,24 @@ def plan_pages(height: float, marks: dict, cap: float = HEIGHT_CAP_PX) -> list[C
                 pick = Cut(forced(limit, start), "cap")
             cuts.append(pick)
             start = pick.at
-        if end < height:
+        if end < marks.height:
             cuts.append(Cut(end, "page"))
             start = end
     return cuts
 
 
-def place_areas(areas: list[dict], bounds: list[float], scale: float = 1.0) -> list[dict]:
-    """Answer areas (name, rect in px of the whole content) on the pages cut at `bounds`: {name,
-    page (0-based), rect in points}. One that a cut divides is on both pages. `scale` is how much the
-    content was shrunk to fit the page width (see fit_scale)."""
-    out = []
-    for i, (start, end) in enumerate(zip(bounds, bounds[1:])):
-        top = CUT_MARGIN_PX if i else 0
-        for a in areas:
-            x0, y0, x1, y1 = a["rect"]
-            y0, y1 = max(y0, start), min(y1, end)
-            if a["name"] and y0 < y1:
-                out.append({"name": a["name"], "page": i,
-                            "rect": [round(v * PT_PER_PX, 2) for v in
-                                     (x0 * scale, (y0 - start) * scale + top, x1 * scale, (y1 - start) * scale + top)]})
-    return out
+def plan_pages(marks: Marks, height_cap_px: float = HEIGHT_CAP_PX) -> PagePlan:
+    """The pages for content, none taller than `height_cap_px` (see plan_cuts)."""
+    scale = fit_scale(marks.width)
+    return PagePlan(marks.height, plan_cuts(marks, content_cap(height_cap_px, scale)), scale)
+
+
+def place_areas(areas: list[dict], plan: PagePlan) -> list[dict]:
+    """Answer areas of the content (name, rect in px) on its pages: {name, page (from 0), rect in points}.
+    One that a cut divides is on both pages."""
+    return [{"name": a["name"], "page": page, "rect": [round(v, 2) for v in rect]}
+            for page in range(len(plan.windows)) for a in areas if a["name"]
+            for on, rect in plan.place(a["rect"]) if on == page]
 
 
 def fit_scale(content_width: float, page_width: float = VIEWPORT_WIDTH_PX) -> float:
@@ -440,23 +526,21 @@ def footer_html(doc_id: str, title: str) -> str:
     return f"<div class='inkbridge-footer'>{html_lib.escape(text)}</div>"
 
 
-def stack_windows(windows: list[bytes], margin_pt: float = CUT_MARGIN_PX * PT_PER_PX,
-                  width_pt: float | None = None) -> bytes:
-    """One-page PDFs of consecutive windows -> one PDF with a page each, with a margin on the side of every cut.
+def stack_windows(windows: list[bytes], plan: PagePlan) -> bytes:
+    """One-page PDFs of the plan's windows -> one PDF with a page each, as wide as the tablet's, with a margin
+    on the side of every cut.
 
     The margin is added here rather than in the browser, where it would be filled with the content around
-    the window. With `width_pt`, every window is scaled to that width.
+    the window.
     """
     out = pymupdf.open()
     for i, w in enumerate(windows):
         with pymupdf.open(stream=w, filetype="pdf") as one:
             r = one[0].rect
-            width = width_pt or r.width
-            height = r.height * width / r.width
-            top = margin_pt if i else 0.0
-            below = margin_pt if i < len(windows) - 1 else 0.0
-            page = out.new_page(width=width, height=height + top + below)
-            page.show_pdf_page(pymupdf.Rect(0, top, width, top + height), one, 0)
+            height = r.height * PAGE_WIDTH_PT / r.width
+            above, below = plan.margins_pt(i)
+            page = out.new_page(width=PAGE_WIDTH_PT, height=height + above + below)
+            page.show_pdf_page(pymupdf.Rect(0, above, PAGE_WIDTH_PT, above + height), one, 0)
     data = out.tobytes(garbage=3, deflate=True)
     out.close()
     return data
@@ -471,10 +555,9 @@ async def render_tall_pdf(
     ready_selector: str | None = None,
     timeout_ms: int = 30_000,
     height_cap_px: float = HEIGHT_CAP_PX,
-) -> tuple[bytes, list[Cut], list[dict]]:
-    """Render HTML (or a public URL) to one PDF of tall pages, cut where plan_pages says; returns it,
-    the cuts (in px as drawn, so of the content shrunk to fit: see fit_scale) and the answer areas (see
-    place_areas). No page is taller than `height_cap_px`."""
+) -> Rendered:
+    """Render HTML (or a public URL) to one PDF of tall pages, none taller than `height_cap_px`, cut where
+    plan_pages says."""
     from playwright.async_api import async_playwright
 
     if (html is None) == (url is None):
@@ -503,13 +586,9 @@ async def render_tall_pdf(
             await page.evaluate(
                 "(f) => document.body.insertAdjacentHTML('beforeend', f)", footer_html(doc_id, title)
             )
-            marks = await page.evaluate(BREAKS_JS)
-            height = marks["height"]
-            scale = fit_scale(marks["width"])
-            # Pages after a cut get a margin above and below, so they need that much less content; and some
-            # for the rounding of page sizes.
-            cuts = plan_pages(height, marks, cap=(height_cap_px - 2 * CUT_MARGIN_PX - 3) / scale)
-            bounds = [0.0, *(c.at for c in cuts), float(height)]
+            marks = Marks.from_page(await page.evaluate(BREAKS_JS))
+            plan = plan_pages(marks, height_cap_px)
+
             # One box of a size that does not depend on what is in it is never divided between pages. Left to
             # divide it, the browser keeps lines, rows and boxes whole by its own rules: what is on the edge
             # of a window would go to the page after it, which is not printed.
@@ -518,10 +597,10 @@ async def render_tall_pdf(
                   document.body.style.setProperty('height', `${h}px`, 'important');
                   document.body.style.setProperty('contain', 'size', 'important');
                 }""",
-                height,
+                plan.height,
             )
             windows = []
-            for start, end in zip(bounds, bounds[1:]):
+            for start, end in plan.windows:
                 # Shift the content up and clip it to this window.
                 await page.evaluate(
                     """([start, end, height]) => {
@@ -534,17 +613,16 @@ async def render_tall_pdf(
                         'clip-path', `inset(${start}px -100000px ${height - end}px -100000px)`, 'important');
                       document.body.style.setProperty('margin-top', `${-start}px`, 'important');
                     }""",
-                    [start, end, height],
+                    [start, end, plan.height],
                 )
                 windows.append(await page.pdf(
-                    width=f"{VIEWPORT_WIDTH_PX / scale:.2f}px",
+                    width=f"{plan.print_width_px:.2f}px",
                     height=f"{int(end - start) + 1}px",
                     print_background=True,
                     page_ranges="1",
                 ))
-            data = stack_windows(windows, width_pt=VIEWPORT_WIDTH_PX * PT_PER_PX)
-            placed = [Cut(c.at * scale, c.by) for c in cuts]
-            return stamp_id(data, doc_id, title), placed, place_areas(marks["areas"], bounds, scale)
+            pdf = stamp_id(stack_windows(windows, plan), doc_id, title)
+            return Rendered(pdf, plan, place_areas(marks.areas, plan))
         finally:
             await browser.close()
 

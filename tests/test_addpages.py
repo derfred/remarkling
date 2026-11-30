@@ -17,7 +17,8 @@ OLD = {"lastModified": "1700000000000"}
 def rendered(monkeypatch):
     """The browser's part: markdown renders to one page with an answer area."""
     async def fake(base_id, title, *, html=None, url=None, ready_selector=None):
-        return sample_pdf(text="Added text"), [], [{"name": "A", "page": 0, "rect": [0, 0, 100, 100]}]
+        return render.Rendered(sample_pdf(text="Added text"), render.PagePlan(1000),
+                               [{"name": "A", "page": 0, "rect": [0, 0, 100, 100]}])
 
     monkeypatch.setattr(render, "render_tall_pdf", fake)
 

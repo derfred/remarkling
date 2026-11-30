@@ -40,7 +40,7 @@ async def test_tools_listed():
 @pytest.fixture
 def rendered(monkeypatch):
     async def fake(base_id, title, **kw):
-        return sample_pdf(), [], []
+        return render.Rendered(sample_pdf(), render.PagePlan(1000), [])
 
     monkeypatch.setattr(render, "render_tall_pdf", fake)
 
