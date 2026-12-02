@@ -44,6 +44,19 @@ which are left out. Kinds: {kinds}. `opened` comes only when asked for.
 
 Act on each instruction once: keep your cursor, and say on the page or in the document's context what you did.
 
+## Screen
+
+While the user shares their screen (on the tablet: Share > Screen Share), you can see what it shows:
+
+    curl -s "$B/api/screen.png" -o screen.png                 # the screen now
+    curl -s "$B/api/screen"                                   # {seq, width, height, rotation, cursor, updated}
+    curl -s "$B/api/screen.png?after=$SEQ&wait=25" -o next.png  # once it differs from frame $SEQ
+    curl -s "$B/api/screen/status"                            # is a session up? (starts none)
+
+404 means nothing is shared: ask the user to start Screen Share. The first request takes a few seconds to
+connect; the session stays up while requests keep coming. `cursor` is where the pen hovers, in screen pixels.
+`X-Screen-Seq` on the PNG is the `after` for next time. `/api/screen/live` is a live image stream for a browser.
+
 ## Push
 
     curl -s -F file=@spec.md -F title=Spec -F folder=/Inbox -F replaces=rm-abcdef "$B/api/docs"

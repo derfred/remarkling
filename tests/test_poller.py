@@ -90,6 +90,19 @@ async def test_notifications_trigger_polls_and_bursts_are_debounced():
         await stop(task)
 
 
+async def test_screen_share_signalling_does_not_poll():
+    t = NotifyingTransport()
+    bridge = CountingBridge(t)
+    task = asyncio.create_task(poller.run(bridge, settings(), debounce_s=0.01))
+    try:
+        await wait_until(lambda: bridge.polls == 1)
+        t.queue.put_nowait({"event": "ScreenshareMessage", "data": "{}"})
+        await asyncio.sleep(0.1)
+        assert bridge.polls == 1
+    finally:
+        await stop(task)
+
+
 async def test_reconnects_and_catches_up_after_drop():
     t = NotifyingTransport()
     t.fail = 1

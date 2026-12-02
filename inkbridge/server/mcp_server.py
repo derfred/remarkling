@@ -28,6 +28,7 @@ from ..bridge import get_bridge
 from ..reading.reader import REGION_MAX, parse_pages
 from ..document.renderer import PageNotFound
 from ..push.sources import Options, PushError
+from ..tablet.screenshare.signaling import NotSharing
 
 MAX_IMAGES = 8
 MAX_WAIT_S = 50.0  # clients time tool calls out
@@ -293,3 +294,15 @@ async def changes(since: int | None = None, wait: float = 0, quiet: float = 0, d
     created, removed, trashed, restored, renamed, moved, ink, pages, content, tags, opened."""
     return await get_bridge().changes(since, wait=min(wait, MAX_WAIT_S), quiet=quiet, doc=doc, folder=folder,
                                       kinds=kinds, own=own, limit=max(1, min(limit, 500)))
+
+
+@tool(READ)
+async def screen() -> list:
+    """What the tablet shows right now, as an image: works while the user shares their screen
+    (Share > Screen Share on the tablet). Otherwise it says so: ask them to start it."""
+    try:
+        frame = await get_bridge().screen.frame()
+    except NotSharing as e:
+        return [str(e)]
+    return [_json(frame.info()), Image(data=frame.png, format="png")]
+

@@ -22,6 +22,8 @@ from .tablet.changes import Feed
 from .tablet.cloud import CloudTransport
 from .tablet.library import Library
 from .tablet.organise import Organiser
+from .tablet.screenshare import signaling
+from .tablet.screenshare.session import ScreenShare, parse_ice_servers
 
 
 class InkBridge:
@@ -80,7 +82,20 @@ class InkBridge:
     def text_index(self) -> TextIndex:
         return TextIndex(self.transport, self.library, self.store, self.settings.text_index_max_mb)
 
+    @cached_property
+    def screen(self) -> ScreenShare:
+        """The tablet's screen while the user shares it."""
+        s = self.settings
+
+        def join():
+            return signaling.join(self.transport, s.rm_screenshare, s.rm_screenshare_mqtt,
+                                  s.rm_screenshare_url or s.rm_sync_host)
+
+        return ScreenShare(join, parse_ice_servers(s.rm_ice_servers), s.screen_idle_s)
+
     async def aclose(self) -> None:
+        if "screen" in self.__dict__:
+            await self.screen.aclose()
         if self._transport is not None:
             await self._transport.aclose()
 

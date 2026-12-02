@@ -1,4 +1,4 @@
-"""Command line: inkbridge push | register | serve | poller. Everything else is the HTTP API (server/guide.md)."""
+"""Command line: inkbridge push | register | screen | serve | poller. Everything else is the HTTP API (server/guide.md)."""
 
 from __future__ import annotations
 
@@ -54,6 +54,26 @@ async def _register(args) -> None:
     print(token)
 
 
+async def _screen(args) -> None:
+    from .bridge import get_bridge
+
+    bridge = get_bridge()
+    out = Path(args.out)
+    try:
+        if not args.follow:
+            frame = await bridge.screen.frame(timeout=args.timeout)
+            out.write_bytes(frame.png)
+            print(json.dumps({**frame.info(), "file": str(out)}))
+            return
+        async for frame in bridge.screen.frames():
+            tmp = out.with_suffix(".tmp")
+            tmp.write_bytes(frame.png)
+            tmp.replace(out)
+            print(json.dumps({**frame.info(), "file": str(out)}), flush=True)
+    finally:
+        await bridge.aclose()
+
+
 def main(argv: list[str] | None = None) -> None:
     load_dotenv(find_dotenv(usecwd=True))
     parser = argparse.ArgumentParser(prog="inkbridge")
@@ -71,6 +91,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("register", help="exchange a one-time code for a device token")
     p.add_argument("code", help="8-letter code from my.remarkable.com/device/desktop/connect")
     p.set_defaults(func=_register)
+
+    p = sub.add_parser("screen", help="save the tablet's screen while it is shared (Screen Share)")
+    p.add_argument("-o", "--out", default="screen.png")
+    p.add_argument("--follow", action="store_true", help="keep the file up to date until the share ends")
+    p.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for the first picture")
+    p.set_defaults(func=_screen)
 
     p = sub.add_parser("serve", help="run the MCP + HTTP server")
     p.add_argument("--host", default="0.0.0.0")

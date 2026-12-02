@@ -4,6 +4,7 @@
   import Blobs from "./views/Blobs.svelte";
   import Blob from "./views/Blob.svelte";
   import Stats from "./views/Stats.svelte";
+  import Screen from "./views/Screen.svelte";
   import TabBar from "./lib/TabBar.svelte";
   import Toast from "./lib/Toast.svelte";
   import { route } from "./lib/router.svelte.js";
@@ -17,6 +18,8 @@
     <Blobs />
   {:else if route.view === "blob" && route.arg}
     <Blob key={route.arg} />
+  {:else if route.view === "screen"}
+    <Screen />
   {:else if route.view === "stats"}
     <Stats />
   {:else}

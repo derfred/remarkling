@@ -24,6 +24,17 @@ class Settings:
     # pages does not depend on it (renderer.PDF_PT_PER_UNIT).
     rm_page_width_units: float = field(default_factory=lambda: float(_env("RM_PAGE_WIDTH_UNITS", "1404")))
     inbox_folder: str = field(default_factory=lambda: _env("RM_INBOX", "Inbox"))
+    # Screen share (tablet/screenshare): how to reach the tablet's room. auto tries rest, then mqtt.
+    rm_screenshare: str = field(default_factory=lambda: _env("RM_SCREENSHARE", "auto").lower())
+    rm_screenshare_mqtt: str = field(
+        default_factory=lambda: _env("RM_SCREENSHARE_MQTT", "vernemq-prod.cloud.remarkable.engineering:443"))
+    # Base of /screenshare/v1; empty: the sync host.
+    rm_screenshare_url: str = field(default_factory=lambda: _env("RM_SCREENSHARE_URL").rstrip("/"))
+    # ICE servers beyond the room's own: a JSON list of {"urls", "username", "credential"}, or
+    # comma-separated stun:/turn: URLs. A server outside the tablet's network may need a TURN server.
+    rm_ice_servers: str = field(default_factory=lambda: _env("RM_ICE_SERVERS"))
+    # How long a screen share session outlives the last request for the screen.
+    screen_idle_s: float = field(default_factory=lambda: float(_env("SCREEN_IDLE_S", "20")))
 
     # Service
     # The base URL create_upload's links start with. Empty: the one the MCP request came in on

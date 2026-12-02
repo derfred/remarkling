@@ -1,4 +1,4 @@
-// Hash routes: #/library[/<folder uuid>|/trash], #/doc/<uuid>, #/blobs, #/blob/<key>, #/stats.
+// Hash routes: #/library[/<folder uuid>|/trash], #/doc/<uuid>, #/screen, #/blobs, #/blob/<key>, #/stats.
 function parse() {
   const [, view, ...rest] = (location.hash || "#/library").split("/");
   return { view: view || "library", arg: rest.length ? decodeURIComponent(rest.join("/")) : null };
