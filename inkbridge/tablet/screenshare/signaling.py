@@ -19,7 +19,11 @@ rmfakecloud) and, as far as is published, were only verified against self-hosted
         Publish to remarkable/screenshare/signaling/user/{uid}/client/{cid}; replies arrive on
         user/{uid}/signaling and user/{uid}/client/{cid}/signaling/#.
   rest  /screenshare/v1/rooms/... over HTTPS (OS 3.27+); replies arrive on the notifications websocket
-        as ScreenshareMessage events with the body in the message data.
+        as ScreenshareMessage events with the body in the message data. Seen working against the
+        official cloud (2026-12-02, sync host internal.cloud.remarkable.com): join-active answers the
+        room's clients (the tablet isOwner) and Twilio STUN/TURN servers; the tablet's offer and
+        trickled candidates come as the bare {"type": "webtrc", "payload": ...}, sender not named.
+        The cloud keeps one notifications socket per token: holding one closes the poller's.
 
 "auto" tries REST, then MQTT. Everything sent and received is logged at debug level, so the first
 real session shows which of it the official cloud does.
@@ -70,6 +74,7 @@ class Room:
     ice_servers: list[dict] = field(default_factory=list)  # [{"urls": [...], "username": ..., "credential": ...}]
     client_id: str | None = None  # ours, as the room knows it
     via: str = ""
+    owner: str | None = None  # the tablet's client ID (it created the room), if the room says
 
 
 class Signaling(Protocol):
@@ -82,6 +87,9 @@ class Signaling(Protocol):
 
     def messages(self) -> AsyncIterator[dict]:
         """What the room sends us: {"type": "direct"|"broadcast", "clientId": sender, "payload": ...}."""
+
+    async def settled(self) -> None:
+        """The connection is up: signalling is no longer needed (it may let go of what it holds)."""
 
 
 def ice_servers(value: Any) -> list[dict]:
@@ -208,6 +216,9 @@ class MqttSignaling:
         while True:
             yield await self._queue.get()
 
+    async def settled(self) -> None:
+        pass
+
 
 # --- REST -----------------------------------------------------------------------------------------
 
@@ -237,10 +248,13 @@ class RestSignaling:
     @asynccontextmanager
     async def joined(self) -> AsyncIterator[RestSignaling]:
         async with AsyncExitStack() as stack:
-            # Replies come on the notifications websocket: listen before asking for anything.
-            events = await stack.enter_async_context(self.transport.notifications())
+            # Replies come on the notifications websocket: listen before asking for anything. The cloud
+            # keeps one such socket per token, so this one closes the poller's: settled() gives it back.
+            self._listening = AsyncExitStack()
+            stack.push_async_callback(self._listening.aclose)
+            events = await self._listening.enter_async_context(self.transport.notifications())
             reader = asyncio.create_task(self._read(events))
-            stack.callback(reader.cancel)
+            self._listening.callback(reader.cancel)
             r = await self._call("POST", "/rooms/join-active", {})
             body = _decode(r.text) or {}
             if r.status_code == 404 and "room" in json.dumps(body).lower():
@@ -249,18 +263,32 @@ class RestSignaling:
                 raise Unavailable(f"POST {self.base}/rooms/join-active: {r.status_code} {r.text[:200]}")
             me = body.get("clientId") or next(
                 (c.get("clientId") for c in body.get("clients", []) if isinstance(c, dict) and c.get("self")), None)
-            self.room = Room(str(body["roomId"]), ice_servers(body.get("iceServers")), me, "rest")
+            owner = next((c.get("clientId") for c in body.get("clients", [])
+                          if isinstance(c, dict) and c.get("isOwner")), None)
+            self.room = Room(str(body["roomId"]), ice_servers(body.get("iceServers")), me, "rest", owner)
             yield self
+
+    async def settled(self) -> None:
+        await self._listening.aclose()
 
     async def _read(self, events: AsyncIterator[dict]) -> None:
         async for event in events:
             if not str(event.get("event", "")).startswith("Screenshare"):
                 continue
             body = _decode(event.get("data"))
-            log.debug("screen share signal in", extra={"via": "rest", "event": event.get("event"), "body": body})
-            if body is not None:
-                body.setdefault("clientId", event.get("sourceClientId") or event.get("sourceDeviceID"))
-                self._queue.put_nowait(body)
+            log.debug("screen share signal in", extra={
+                "via": "rest", "event": event.get("event"), "body": body,
+                "attributes": {k: v for k, v in event.items() if k != "data"}})
+            if body is None:
+                continue
+            # The official cloud delivers the payload itself ({"type": "webtrc", "payload": ...}),
+            # the sender at most in the attributes; self-hosted ones wrap it as "direct".
+            if body.get("type") not in ("direct", "broadcast"):
+                body = {"type": "direct", "payload": body}
+            room = getattr(self, "room", None)
+            body["clientId"] = (body.get("clientId") or event.get("sourceClientId") or event.get("clientId")
+                                or (room.owner if room else None))
+            self._queue.put_nowait(body)
 
     async def request_offer(self) -> None:
         payload: dict = {"type": "request-offer"}

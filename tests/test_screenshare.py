@@ -306,3 +306,28 @@ async def test_http_routes(client):
     client.bridge.__dict__["screen"] = Off()
     r = await client.get("/api/screen.png")
     assert r.status_code == 404 and "Screen Share" in r.json()["detail"]
+
+
+async def test_rest_messages_as_the_official_cloud_sends_them():
+    """Captured 2026-12-02: the data of a ScreenshareMessage is the bare payload; the sender is the room's owner."""
+    sig = signaling.RestSignaling(None, "https://x")
+    sig.room = Room("r", owner="RM02A00423911AK", via="rest")
+
+    def event(body):
+        return {"event": "ScreenshareMessage", "data": json.dumps(body)}
+
+    async def events():
+        yield {"event": "SyncComplete"}
+        yield event({"payload": {"description": "v=0\r\n", "type": "offer"}, "type": "webtrc"})
+        yield event({"payload": {"candidate": "a=candidate:2 1 UDP 2114977535 192.168.1.2 35447 typ host",
+                                 "mid": "0", "type": "candidate"}, "type": "webtrc"})
+
+    await sig._read(events())
+    offer, cand = sig._queue.get_nowait(), sig._queue.get_nowait()
+    assert offer == {"type": "direct", "clientId": "RM02A00423911AK",
+                     "payload": {"payload": {"description": "v=0\r\n", "type": "offer"}, "type": "webtrc"}}
+    assert cand["clientId"] == "RM02A00423911AK"
+    from inkbridge.tablet.screenshare.session import _candidate
+
+    c = _candidate(cand["payload"]["payload"])
+    assert (c.ip, c.port, c.type, c.sdpMid) == ("192.168.1.2", 35447, "host", "0")

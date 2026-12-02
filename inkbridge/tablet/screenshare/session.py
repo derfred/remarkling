@@ -133,6 +133,15 @@ class Session:
             log.info("screen share rotated", extra={"degrees": m.degrees})
         return self.fb.apply(m)
 
+    async def _settle(self) -> None:
+        settled = getattr(self.signaling, "settled", None)
+        if settled is None:
+            return
+        try:
+            await settled()
+        except Exception as e:
+            log.info("signalling did not let go", extra={"error": str(e)})
+
     async def run(self) -> None:
         """Until the stream ends: request an offer, answer it, read the data channel."""
         from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
@@ -151,6 +160,7 @@ class Session:
             channel.on("message", self._on_data)
             channel.on("close", lambda: self._end(ScreenShareError("the data channel closed")))
             channel.send(CLIENT_HANDSHAKE)
+            asyncio.get_running_loop().create_task(self._settle())
 
         @pc.on("connectionstatechange")
         def on_state():
@@ -163,7 +173,8 @@ class Session:
                 payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
                 if payload.get("type") not in ("webtrc", "webrtc") or not isinstance(payload.get("payload"), dict):
                     continue
-                inner, sender = payload["payload"], body.get("clientId")
+                inner = payload["payload"]
+                sender = body.get("clientId") or getattr(self.signaling.room, "owner", None)
                 if inner.get("type") == "offer":
                     if self._tablet is not None:
                         continue  # one offer per session; a second is for another viewer
