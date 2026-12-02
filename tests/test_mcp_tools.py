@@ -30,7 +30,7 @@ def images(blocks):
 
 async def test_tools_listed():
     tools = {t.name: t for t in await mcp.list_tools()}
-    assert set(tools) == {"search", "read", "push", "create_upload", "update", "transcribe", "remove", "changes"}
+    assert set(tools) == {"search", "read", "push", "create_upload", "update", "transcribe", "remove", "changes", "screen"}
     assert tools["search"].annotations.read_only_hint and tools["remove"].annotations.destructive_hint
     assert all(t.description for t in tools.values())
     from inkbridge.tablet.changes import KINDS

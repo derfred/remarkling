@@ -4,6 +4,7 @@
 
   const TABS = [
     { id: "library", label: "Library", icon: "folderOutline", views: ["library", "doc"] },
+    { id: "screen", label: "Screen", icon: "screen", views: ["screen"] },
     { id: "blobs", label: "Blobs", icon: "blobs", views: ["blobs", "blob"] },
     { id: "stats", label: "Stats", icon: "stats", views: ["stats"] },
   ];

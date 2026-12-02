@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -230,14 +231,32 @@ def default_notifications_url(sync_host: str) -> str:
 def parse_notification(raw: str | bytes) -> dict:
     """The attributes of a notification: {"event": "SyncComplete", "sourceDeviceID": ..., ...}.
 
-    Messages look like {"message": {"attributes": {...}, "messageId": ..., "publishTime": ...},
-    "subscription": ...}. Anything else still counts as "something changed", so it parses to {}.
+    Messages look like {"message": {"attributes": {...}, "data": <base64>, "messageId": ...,
+    "publishTime": ...}, "subscription": ...}. A message's data, if any, comes decoded as "data"
+    (screen share signalling travels there). Anything else still counts as "something changed", so
+    it parses to {}.
     """
     try:
         msg = json.loads(raw)
-        attrs = msg.get("message", {}).get("attributes", {})
-        return dict(attrs) if isinstance(attrs, dict) else {}
+        message = msg.get("message", {})
+        attrs = message.get("attributes", {})
+        out = dict(attrs) if isinstance(attrs, dict) else {}
+        if isinstance(data := message.get("data"), str) and data:
+            try:
+                out["data"] = base64.b64decode(data).decode("utf-8", "replace")
+            except (binascii.Error, ValueError):
+                out["data"] = data
+        return out
     except (ValueError, AttributeError):
+        return {}
+
+
+def token_claims(token: str) -> dict:
+    """The claims of a JWT, unchecked: the cloud checks them, this only reads the user's ID."""
+    try:
+        part = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError, binascii.Error):
         return {}
 
 
@@ -333,6 +352,12 @@ class CloudTransport:
         if r.status_code != 200:
             raise CloudError(f"user token refresh failed: {r.status_code} {r.text[:200]}")
         self._user_token = r.text.strip()
+        return self._user_token
+
+    async def user_token(self, refresh: bool = False) -> str:
+        """A user token for the cloud's other services (screen share signalling)."""
+        if refresh or not self._user_token:
+            return await self._refresh_user_token()
         return self._user_token
 
     async def _request(self, method: str, path: str, **kw) -> httpx.Response:

@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 from starlette.datastructures import UploadFile
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
 from ..config import get_settings
 from ..push import sources
@@ -256,6 +256,61 @@ async def delete_transcript(doc: str, page: str, kind: str = "text"):
 @router.get("/docs/{doc}/transcripts")
 async def transcripts(doc: str, kind: str | None = None):
     return await get_bridge().transcripts.list(doc, kind)
+
+
+# --- screen -----------------------------------------------------------------------------------
+
+# The live stream's frame rate cap: the tablet's own updates come much faster while the user writes.
+LIVE_MIN_INTERVAL_S = 0.25
+
+
+@router.get("/screen")
+async def screen(after: int | None = None, wait: float = Query(25, ge=0, le=50)):
+    """The tablet's screen while the user shares it: its size, rotation, pen position and seq.
+    404 when nothing is shared. See /api/guide."""
+    s = get_bridge().screen
+    frame = await (s.next_frame(after, wait) if after is not None else s.frame())
+    return {**frame.info(), **s.status()}
+
+
+@router.get("/screen.png")
+async def screen_png(after: int | None = None, wait: float = Query(25, ge=0, le=50)):
+    """The tablet's screen as a PNG; with after=<seq>, once it changes (or after wait seconds)."""
+    s = get_bridge().screen
+    frame = await (s.next_frame(after, wait) if after is not None else s.frame())
+    return Response(frame.png, media_type="image/png", headers={
+        "Cache-Control": "no-store", "X-Screen-Seq": str(frame.seq),
+        "X-Screen-Cursor": ",".join(map(str, frame.cursor)) if frame.cursor else "",
+    })
+
+
+@router.get("/screen/live")
+async def screen_live():
+    """The tablet's screen as a live image stream (multipart/x-mixed-replace): open it in a browser."""
+    frames = get_bridge().screen.frames()
+    first = await anext(frames)  # errors (not sharing) as a normal response, before streaming starts
+
+    async def parts():
+        frame = first
+        try:
+            while True:
+                yield (b"--frame\r\nContent-Type: image/png\r\nContent-Length: " + str(len(frame.png)).encode()
+                       + b"\r\n\r\n" + frame.png + b"\r\n")
+                await asyncio.sleep(LIVE_MIN_INTERVAL_S)
+                frame = await anext(frames)
+        except StopAsyncIteration:
+            return
+        finally:
+            await frames.aclose()
+
+    return StreamingResponse(parts(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
+
+
+@router.get("/screen/status")
+def screen_status():
+    """Whether a screen share session is up, without starting one."""
+    return get_bridge().screen.status()
 
 
 # --- follow -----------------------------------------------------------------------------------

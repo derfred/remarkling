@@ -37,6 +37,21 @@ export async function blobUrl(path) {
   return URL.createObjectURL(await (await request("/api/docs" + path)).blob());
 }
 
+/**
+ * The tablet's screen while it is shared: { url (a blob URL; revoke it), seq, cursor }. With `after`, it
+ * comes once the screen differs from that frame, or after `wait` seconds.
+ */
+export async function screen(after = null, wait = 25) {
+  const q = after == null ? "" : `?after=${after}&wait=${wait}`;
+  const r = await request("/api/screen.png" + q);
+  const cursor = r.headers.get("X-Screen-Cursor");
+  return {
+    url: URL.createObjectURL(await r.blob()),
+    seq: Number(r.headers.get("X-Screen-Seq")),
+    cursor: cursor ? cursor.split(",").map(Number) : null,
+  };
+}
+
 /** The file name a Content-Disposition header gives: filename*= (UTF-8) over filename=. */
 function dispositionName(header) {
   const star = /filename\*=UTF-8''([^;]+)/i.exec(header || "");

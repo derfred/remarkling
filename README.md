@@ -7,6 +7,7 @@ Markdown, PDFs and URLs to it, get handwriting back, and follow what changes.
 find:   name, tag, folder, full text ─▶ any document on the tablet, by UUID, rm-xxxxxx, path or name
 push:   chat / agent / Shortcut / CLI ─▶ render tall PDF + rm-xxxxxx ID ─▶ a folder on the tablet
 follow: cloud notification ─▶ poller ─▶ events with a cursor ─▶ GET /api/changes (long poll) / MCP changes
+see:    Screen Share on the tablet ─▶ cloud signalling + WebRTC ─▶ GET /api/screen.png / MCP screen / UI
 read:   ink since a version ─▶ regions + printed text beside them + images ─▶ the agent reads it
 keep:   transcripts and context that agents store, for search and for the next agent
 ```
@@ -44,6 +45,7 @@ inkbridge/
     organise.py    # rename, move, tag, pin, trash, restore
     changes.py     # the change feed: compares the library with the last state, records and serves events
     ink.py         # ink versions, stroke IDs
+    screenshare/   # the screen while the user shares it: signalling (REST or MQTT), WebRTC (aiortc), RFB v2 decoder
     naming.py      # titles and the doc ID in them
   push/            # the push pipeline: content in, a document on the tablet out
     pusher.py      # Pusher: record, upload, undo; adding pages
@@ -123,6 +125,22 @@ reported twice or lost. Use one `quiet` per cursor.
 Events, ink versions and stroke lists are kept `RETENTION_DAYS` (90). A cursor that reaches back
 further is answered with `missed`, an ink version with 404. Transcripts, contexts and the text index
 are not pruned.
+
+### Screen share
+
+While the user shares their screen (Share > Screen Share on the tablet), `GET /api/screen.png`, the MCP
+tool `screen`, the UI's Screen tab and `inkbridge screen -o out.png` show what it shows. The first request
+joins the tablet's room as a passive viewer, answers its WebRTC offer and decodes the stream; the session
+stays up `SCREEN_IDLE_S` (20 s) after the last request. Nothing is started from here: with no share,
+the answer is 404.
+
+The protocol is unofficial and reverse engineered (see `tablet/screenshare/`); the public work it follows
+was verified against self-hosted clouds only. Signalling goes through the cloud, by REST (`/screenshare/v1`,
+replies on the notifications websocket) or MQTT (`vernemq-prod.cloud.remarkable.engineering:443`);
+`RM_SCREENSHARE` picks, `auto` tries both. Both log every message at debug level. The picture itself
+travels peer to peer over WebRTC, so the pod needs outbound UDP to the tablet's network, or a TURN server
+(from the room, or `RM_ICE_SERVERS`). The poller logs every notification other than `SyncComplete` in
+full and does not poll on `Screenshare*` ones.
 
 ### The text index
 

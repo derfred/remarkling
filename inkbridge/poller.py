@@ -54,12 +54,21 @@ class Listener:
                     log.info("notifications connected")
                     self.wake.set()  # catch up on anything synced while disconnected
                     async for event in events:
-                        log.info("notification received", extra={
+                        kind = str(event.get("event", ""))
+                        extra = {
                             "event": event.get("event"),
                             "source_device": event.get("sourceDeviceDesc"),
                             "source_device_id": event.get("sourceDeviceID"),
-                        })
-                        self.wake.set()
+                        }
+                        if kind != "SyncComplete":  # rare, and still being learnt: keep every attribute
+                            extra["attributes"] = {k: v for k, v in event.items() if k != "data"}
+                            extra["data_bytes"] = len(event.get("data", ""))
+                        log.info("notification received", extra=extra)
+                        if "data" in event:
+                            log.debug("notification data", extra={"event": kind, "data": event["data"][:4000]})
+                        # Screen share signalling (ScreenshareMessage, ...) comes in bursts and syncs nothing.
+                        if not kind.startswith("Screenshare"):
+                            self.wake.set()
                 log.info("notifications closed")
             except Exception as e:
                 log.warning("notifications unavailable", extra={"error": str(e), "error_type": type(e).__name__})
