@@ -331,3 +331,51 @@ async def test_rest_messages_as_the_official_cloud_sends_them():
 
     c = _candidate(cand["payload"]["payload"])
     assert (c.ip, c.port, c.type, c.sdpMid) == ("192.168.1.2", 35447, "host", "0")
+
+
+def test_tablet_certificate_with_x509_version_2():
+    """xochitl's DTLS certificate says version 2, which cryptography will not load (seen 2026-12-02)."""
+    import hashlib
+    import warnings
+
+    from aiortc import RTCDtlsFingerprint, RTCDtlsParameters
+    from aiortc import rtcdtlstransport as dtls
+    from OpenSSL import crypto
+
+    from inkbridge.tablet.screenshare.session import accept_any_certificate_version
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        key = crypto.PKey()
+        key.generate_key(crypto.TYPE_RSA, 1024)
+        cert = crypto.X509()
+        cert.set_version(1)
+        cert.set_serial_number(1)
+        cert.gmtime_adj_notBefore(0)
+        cert.gmtime_adj_notAfter(3600)
+        cert.set_issuer(cert.get_subject())
+        cert.set_pubkey(key)
+        cert.sign(key, "sha256")
+        der = crypto.dump_certificate(crypto.FILETYPE_ASN1, cert)
+    with pytest.raises(Exception):
+        cert.to_cryptography()
+
+    accept_any_certificate_version()
+    h = hashlib.sha256(der).hexdigest().upper()
+    good = ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+    class Transport:
+        state = None
+
+        class _ssl:
+            @staticmethod
+            def get_peer_certificate():
+                return cert
+
+        def _set_state(self, state):
+            self.state = state
+
+    for value, failed in ((good, False), (good.replace(good[:2], "00", 1) if good[:2] != "00" else "FF" + good[2:], True)):
+        t = Transport()
+        dtls.RTCDtlsTransport._validate_peer_identity(t, RTCDtlsParameters([RTCDtlsFingerprint("sha-256", value)]))
+        assert (t.state == dtls.State.FAILED) is failed

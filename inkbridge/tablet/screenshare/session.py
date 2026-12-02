@@ -50,6 +50,39 @@ class Frame:
                 "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.at))}
 
 
+def accept_any_certificate_version() -> None:
+    """Let aiortc check the tablet's DTLS certificate without parsing it.
+
+    xochitl's certificate says X.509 version 2, which the cryptography package refuses to load, and
+    aiortc loads it only to hash it against the offer's fingerprint. This hashes the DER instead:
+    the same check, on any certificate. Seen with xochitl 3.x, 2026-12-02.
+    """
+    import hashlib
+    import warnings
+
+    from aiortc import rtcdtlstransport as dtls
+    from OpenSSL import crypto
+
+    if getattr(dtls.RTCDtlsTransport, "_inkbridge_patched", False):
+        return
+
+    def digest(der: bytes, algorithm: str) -> str:
+        h = hashlib.new(algorithm.replace("-", ""), der).hexdigest().upper()
+        return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+    def validate(self, remoteParameters) -> None:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            der = crypto.dump_certificate(crypto.FILETYPE_ASN1, self._ssl.get_peer_certificate())
+        checked = [f for f in remoteParameters.fingerprints if f.algorithm.lower() in dtls.X509_DIGEST_ALGORITHMS]
+        if not checked or any(f.value.upper() != digest(der, f.algorithm.lower()) for f in checked):
+            log.warning("the tablet's DTLS certificate does not match its offer")
+            self._set_state(dtls.State.FAILED)
+
+    dtls.RTCDtlsTransport._validate_peer_identity = validate
+    dtls.RTCDtlsTransport._inkbridge_patched = True
+
+
 def _ice_server(s: dict):
     from aiortc import RTCIceServer
 
@@ -149,6 +182,7 @@ class Session:
         room = self.signaling.room
         servers = [_ice_server(s) for s in room.ice_servers + self.extra_ice]
         # Only the room's and configured servers: aiortc would otherwise ask Google's STUN server.
+        accept_any_certificate_version()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
         pending: list[Any] = []  # candidates that came before the offer
 
