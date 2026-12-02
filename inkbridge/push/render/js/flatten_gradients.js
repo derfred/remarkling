@@ -8,8 +8,10 @@
 //  3. The stops of a box's bottom gradient are made opaque, laid over the colour behind it, where that is
 //     known: not for a box placed over other content (absolute, fixed), nor under a background image,
 //     opacity, filter or blend.
-// Repeating radial gradients stay as they are, and conic ones are always computed per pixel (PDF has no such
-// shading). Returns how many backgrounds were changed, and how many gradients are still costly.
+//  4. A conic gradient is dropped: PDF has no such shading, so it is always computed per pixel, and on paper it
+//     is decoration (pie charts, colour wheels, spinners).
+// Repeating radial gradients stay as they are. Returns how many backgrounds were changed, and how many
+// gradients are still costly.
 () => {
   const MAX_STOPS = 1000;  // in a gradient, once its stops are repeated
   const MAX_RECTS = 4000;  // in an SVG
@@ -32,7 +34,7 @@
   const over = (c, under) => [0, 1, 2].map(i => c[i] * c[3] + under[i] * (1 - c[3]));
   const hasColor = s => { COLOR.lastIndex = 0; return COLOR.test(s); };
   const translucent = layer => (layer.match(COLOR) || []).some(c => rgba(c)[3] < 1);
-  const costly = layer => /^(repeating-|conic-)/.test(layer) || translucent(layer);
+  const costly = layer => /^repeating-/.test(layer) || translucent(layer);
 
   // Split at commas (or whitespace) not inside parentheses.
   const split = (s, sep = ',') => {
@@ -223,6 +225,7 @@
       const m = GRADIENT.exec(layer);
       if (!m) return;
       const [, repeating, kind, inner] = m;
+      if (kind === 'conic') { props['background-image'][i] = 'none'; changed = true; return; }
       const args = split(inner);
       const prelude = hasColor(args[0]) ? null : args.shift();
       const geo = kind === 'linear' ? geometry(s, i) : null;
