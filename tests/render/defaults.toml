@@ -9,6 +9,7 @@ text_within_page = true
 has_doc_id = true
 no_sliced_lines = true
 footer_not_alone = true
+cheap_to_draw = true
 text_scale = { min = 0.98, max = 1.02 }
 min_text_pt = 8
 min_contrast = 60

@@ -304,6 +304,14 @@ def footer_not_alone(layout):
     return ["the last page has only the footer on it"] if alone else []
 
 
+@flag
+def cheap_to_draw(layout):
+    """Nothing in it a viewer takes seconds a page over: soft masks (Chromium's way to print a CSS gradient
+    with transparency) or shadings computed per pixel (a repeating gradient)."""
+    found = layout.costly_paint
+    return [f"{len(found)} costly to draw, such as {found[0]}"] if found else []
+
+
 # --- text -----------------------------------------------------------------------------------------
 
 

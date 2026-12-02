@@ -1,0 +1,15 @@
+why = "CSS gradients printed as they are: with transparency, or repeating, they take a viewer seconds a page; with hard stops (ruled answer boxes, stripes), lines go missing"
+
+[render]
+height_caps = ["default", 900]
+
+[checks]
+contains = [{ text = "END-OF-FIXTURE", page = "last", times = 1 }]
+contains_matches = [
+  { pattern = 'Question \d\.', count = 8 },
+  { pattern = 'Note \d\.', count = 3 },
+]
+
+[known_failure_at.900]
+footer_not_alone = "the last cut leaves the footer alone on its page, gradients or not"
+contains = "the last cut leaves the footer alone on its page, so END-OF-FIXTURE is on the page before"

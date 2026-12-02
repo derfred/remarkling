@@ -1,5 +1,8 @@
 """The checks themselves, on PDFs made to pass and to fail each of them. No browser needed."""
 
+import io
+
+import pikepdf
 import pymupdf
 import pytest
 
@@ -18,8 +21,9 @@ def footer(y, size=8):
     return (40, y, f"Ink Bridge · {DOC_ID} · Title", size)
 
 
-def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID, cut_at=0):
-    """Pages of (x, baseline, text[, size]) -> the facts about a PDF of them. A 4-tuple of numbers is a box."""
+def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID, cut_at=0, soft_mask=False):
+    """Pages of (x, baseline, text[, size]) -> the facts about a PDF of them. A 4-tuple of numbers is a box.
+    soft_mask: the first box is drawn through a soft mask."""
     doc = pymupdf.open()
     for texts in pages:
         page = doc.new_page(width=width, height=height)
@@ -30,10 +34,26 @@ def layout(*pages, height=400, width=510, cuts=None, areas=(), doc_id=DOC_ID, cu
             else:
                 page.draw_rect(pymupdf.Rect(*t))
     data = doc.tobytes()
+    if soft_mask:
+        data = with_soft_mask(data)
     if doc_id:
         data = render.stamp_id(data, doc_id, "Title")
     kinds = ["page"] * (len(pages) - 1) if cuts is None else cuts
     return measure(data, render.PagePlan(0, [render.Cut(cut_at / render.PT_PER_PX, by) for by in kinds]), areas, CAP)
+
+
+def with_soft_mask(data: bytes) -> bytes:
+    """The PDF with its first page drawn under a luminosity soft mask, as Chromium prints a gradient with alpha."""
+    pdf = pikepdf.open(io.BytesIO(data))
+    group = pdf.make_stream(b"1 g 0 0 510 400 re f", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form,
+                            BBox=[0, 0, 510, 400], Group=pikepdf.Dictionary(S=pikepdf.Name.Transparency))
+    page = pdf.pages[0]
+    page.Resources.ExtGState = pikepdf.Dictionary(
+        GM=pikepdf.Dictionary(SMask=pikepdf.Dictionary(Type=pikepdf.Name.Mask, S=pikepdf.Name.Luminosity, G=group)))
+    page.contents_add(pdf.make_stream(b"/GM gs"), prepend=True)
+    out = io.BytesIO()
+    pdf.save(out)
+    return out.getvalue()
 
 
 ONE = [(40, 100, "Some text"), (40, 120, "More text"), footer(380)]
@@ -65,6 +85,7 @@ EXAMPLES = {
                         (True, layout(*TWO), layout([*TWO[0], (40, 400 - MARGIN + 5, "sliced at the bottom")], TWO[1]))],
     "footer_not_alone": [(True, layout(*TWO), layout(TWO[0], [footer(380)])),
                          (True, layout(TWO[0], [(40, 100, 200, 200), footer(380)]), layout(TWO[0], [footer(380)]))],
+    "cheap_to_draw": [(True, layout(ONE), layout(ONE, soft_mask=True))],
     "contains": [([{"text": "Some text"}], layout(ONE), layout(*TWO)),
                  ([{"text": "Some text More text"}], layout(ONE), layout(*TWO)),
                  ([{"text": "Second", "page": "last"}], layout(*TWO), layout(*TWO[::-1])),
