@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
@@ -78,6 +78,7 @@ class Layout:
     areas: list[dict]  # answer areas, as render_tall_pdf returns them (page counted from 0)
     height_cap_pt: float
     doc_id: str | None
+    costly_paint: list[str] = field(default_factory=list)  # see _costly_paint
 
     @property
     def footer_pt(self) -> float | None:
@@ -130,13 +131,44 @@ def _page(page: pymupdf.Page) -> Page:
                 top is None or first < top - FOOTER_RULE_PT)
 
 
+def _costly_paint(doc: pikepdf.Pdf) -> list[str]:
+    """What takes a viewer long to draw, wherever it is in the PDF's pages: soft masks in graphics states,
+    and shadings computed by a PostScript (type 4) function."""
+    found, seen = [], set()
+
+    def walk(obj, path):
+        if isinstance(obj, (pikepdf.Dictionary, pikepdf.Stream)):
+            if obj.is_indirect:
+                if obj.objgen in seen:
+                    return
+                seen.add(obj.objgen)
+            if obj.get("/Type") == "/Page" and path != "page":  # not up into the page tree
+                return
+            if isinstance(obj.get("/SMask"), pikepdf.Dictionary) and "/G" in obj.SMask:
+                found.append(f"soft mask in {path}")
+            if obj.get("/FunctionType") == 4:
+                found.append(f"PostScript function in {path}")
+            for key, value in obj.items():
+                if key not in ("/Parent", "/P"):
+                    walk(value, f"{path}{key}")
+        elif isinstance(obj, pikepdf.Array):
+            for value in obj:
+                walk(value, path)
+
+    for page in doc.pages:
+        walk(page.obj, "page")
+    return found
+
+
 def measure(pdf: bytes, plan: render.PagePlan, areas: list[dict] = (),
             height_cap_px: float = render.HEIGHT_CAP_PX) -> Layout:
     with pymupdf.open(stream=pdf, filetype="pdf") as doc:
         pages = [_page(p) for p in doc]
     with pikepdf.open(io.BytesIO(pdf)) as doc:
         doc_id = str(doc.docinfo[render.ID_KEY]) if render.ID_KEY in doc.docinfo else None
-    return Layout(pages, [c.by for c in plan.cuts], [plan.to_pt(c.at) for c in plan.cuts], list(areas), height_cap_px * render.PT_PER_PX, doc_id)
+        costly = _costly_paint(doc)
+    return Layout(pages, [c.by for c in plan.cuts], [plan.to_pt(c.at) for c in plan.cuts], list(areas),
+                  height_cap_px * render.PT_PER_PX, doc_id, costly)
 
 
 def render_document(path: Path, height_cap_px: float | None = None) -> tuple[bytes, Layout]:

@@ -65,7 +65,7 @@ async def load(page: Page, html: str | None, url: str | None, ready_selector: st
 
 
 async def prepare(page: Page, footer: str) -> None:
-    """Make the document one for paper: our page, everything on it shown, and the footer below."""
+    """Make the document one for paper: our page, everything on it shown, cheap to draw, and the footer below."""
     dark = await page.evaluate(js("is_dark"))  # print.css makes the background white
     await page.add_style_tag(content=css("print"))
     await page.evaluate(js("reset"))
@@ -74,6 +74,10 @@ async def prepare(page: Page, footer: str) -> None:
     await page.evaluate(js("unscroll"))
     if dark:
         await page.evaluate(js("recolor"))
+    gradients = await page.evaluate(js("flatten_gradients"))
+    if gradients["changed"] or gradients["left"]:
+        log.log(logging.WARNING if gradients["left"] else logging.INFO,
+                "backgrounds with gradients redrawn: %d; gradients still costly to draw: %d", gradients["changed"], gradients["left"])
     await page.evaluate("(f) => document.body.insertAdjacentHTML('beforeend', f)", footer)
 
 
