@@ -44,6 +44,8 @@ inkbridge/
     organise.py    # rename, move, tag, pin, trash, restore
     changes.py     # the change feed: compares the library with the last state, records and serves events
     ink.py         # ink versions, stroke IDs
+    strokes.py     # every stroke kept, with the window it was written in; the import of earlier ink
+    timing.py      # strategies that estimate when each stroke of a window was written
     naming.py      # titles and the doc ID in them
   push/            # the push pipeline: content in, a document on the tablet out
     pusher.py      # Pusher: record, upload, undo; adding pages
@@ -66,8 +68,8 @@ inkbridge/
     explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
     files.py       # download names and headers
   web/             # built cache explorer UI (from web/ at the repo root; not in git)
-  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index
-  cli.py           # inkbridge push|register|serve|poller
+  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index, imports strokes
+  cli.py           # inkbridge push|register|serve|poller|strokes retime
   config.py, errors.py, logs.py
 web/               # cache explorer UI: Svelte 5 + Tailwind CSS 4, built by Vite into inkbridge/web
 deploy/jsonnet/    # Kubernetes objects as a jsonnet library; VERSION = the release version
@@ -121,8 +123,31 @@ reaching back behind the cursor if need be: what is ready is always a prefix in 
 reported twice or lost. Use one `quiet` per cursor.
 
 Events, ink versions and stroke lists are kept `RETENTION_DAYS` (90). A cursor that reaches back
-further is answered with `missed`, an ink version with 404. Transcripts, contexts and the text index
-are not pruned.
+further is answered with `missed`, an ink version with 404. Transcripts, contexts, the text index
+and the strokes are not pruned.
+
+### Strokes and when they were written
+
+Every pen stroke is kept in the `strokes` table, for good: its ID, pen, colour, bounding box, and
+all its points in the tablet's own layout (`scene.POINT`, 14 bytes a point: a page with 600 strokes
+is about 300 KB). A stroke that is erased or undone stays, with `removed_at`.
+
+The tablet stores no time per stroke, only their order (`counter`). The time comes from the change
+feed: the strokes new in a page's strokes file are a batch, written after the page's previous change
+and before its latest one, both by the tablet's clock (`modifed` in the page's `.content` entry),
+and never after the bridge saw them (`window_start`, `window_end`). The tablet often syncs minutes
+after it last changed a page, so its clock is the better bound. A page new to the bridge starts its
+window at the latest change of the document's other pages, else at the document's creation.
+
+A timing strategy (`tablet/timing.py`, chosen by `STROKE_TIMING`) estimates `t_start` and `t_end`
+for each stroke of a batch inside the window and records its name in `timing`. `uniform`, the default,
+cuts the window into equal slots in order. To add one, add a class to `STRATEGIES`; `inkbridge
+strokes retime --strategy <name>` estimates every stroke again (windows stay as recorded).
+
+Ink that was on the tablet before strokes were kept is imported by the poller, a document at a time
+in the background, once the change feed has started: all of it is dated to when the import started
+(`stroke_import`, a zero-width window, `origin` `import`). If a page changes before the import gets
+to it, the feed imports its earlier ink first and records the rest as a batch.
 
 ### The text index
 

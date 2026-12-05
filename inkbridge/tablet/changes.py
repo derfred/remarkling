@@ -22,6 +22,7 @@ from . import ink
 from .cloud import CloudError, CloudTransport
 from ..errors import BadRequest
 from .library import Library, Node, iso
+from .strokes import Strokes
 from ..store import Store, now
 
 log = logging.getLogger(__name__)
@@ -58,8 +59,9 @@ def state_of(node: Node) -> dict[str, Any]:
 
 
 class Feed:
-    def __init__(self, transport: CloudTransport, library: Library, store: Store):
+    def __init__(self, transport: CloudTransport, library: Library, store: Store, strokes: Strokes | None = None):
         self.transport, self.library, self.store = transport, library, store
+        self.strokes = strokes  # records the strokes of every ink change, if given
         self._lock = asyncio.Lock()
 
     # --- recording ----------------------------------------------------------------------------
@@ -98,6 +100,8 @@ class Feed:
                 return []
             for u in gone:
                 self.store.text_delete(u)
+                if self.strokes is not None:
+                    self.strokes.gone(u, now())
             return events
 
     async def _compare(self, node: Node, old: dict[str, Any] | None, new: dict[str, Any]) -> list[tuple[str, dict]]:
@@ -133,29 +137,38 @@ class Feed:
 
     async def _ink(self, node: Node, old: dict[str, str], new: dict[str, str]) -> dict[str, Any]:
         """An ink event's data. Costs at most two blob fetches per changed page: its strokes file
-        before (still in the cloud this soon after) and after."""
+        before (still in the cloud this soon after) and after. Records the strokes too."""
         self.store.ink_version_put(node.uuid, ink.version_of(old), old)
         self.store.ink_version_put(node.uuid, ink.version_of(new), new)
         numbers = {p: i for i, (p, _) in enumerate(node.content.pages, start=1)}
+        blobs: dict[str, bytes] = {}  # what was fetched, for the strokes
         pages = []
         for page in sorted(old.keys() | new.keys(), key=lambda p: (numbers.get(p, 10**6), p)):
             if old.get(page) == new.get(page):
                 continue
             entry: dict[str, Any] = {"id": page, "number": numbers.get(page)}
-            before = await self._items(node.uuid, page, old.get(page))
-            after = await self._items(node.uuid, page, new.get(page))
+            before = await self._items(node.uuid, page, old.get(page), blobs)
+            after = await self._items(node.uuid, page, new.get(page), blobs)
             if before is not None and after is not None:
                 entry |= ink.compare(before, after)
             pages.append(entry)
+        if self.strokes is not None:
+            async def fetch(page: str, h: str) -> bytes:
+                if h not in blobs:
+                    blobs[h] = await self.transport.get_blob(h, f"{node.uuid}/{page}.rm")
+                return blobs[h]
+
+            await self.strokes.observed(node, old, new, now(), fetch)
         return {"from": ink.version_of(old), "to": ink.version_of(new), "pages": pages}
 
-    async def _items(self, uuid: str, page: str, h: str | None) -> dict[str, list[str]] | None:
+    async def _items(self, uuid: str, page: str, h: str | None,
+                     blobs: dict[str, bytes]) -> dict[str, list[str]] | None:
         if h is None:
             return {"strokes": [], "highlights": []}
         if (found := ink.items(self.store, h)) is not None:
             return found
         try:
-            data = await self.transport.get_blob(h, f"{uuid}/{page}.rm")
+            data = blobs[h] = await self.transport.get_blob(h, f"{uuid}/{page}.rm")
             return await asyncio.to_thread(ink.items, self.store, h, data)
         except CloudError:
             log.warning("strokes file gone", extra={"rm_uuid": uuid, "page_id": page})

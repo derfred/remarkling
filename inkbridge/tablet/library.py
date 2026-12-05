@@ -35,6 +35,7 @@ class Content:
     page_tags: tuple[tuple[str, str], ...] = ()  # (page ID, tag)
     pages: tuple[tuple[str | None, int | None], ...] = ()  # (page ID, PDF page), in tablet order
     last_page_id: str | None = None  # where it was last open
+    page_modified: tuple[tuple[str, float], ...] = ()  # (page ID, its last change by the tablet's clock)
 
     @classmethod
     def of(cls, content: dict) -> Content:
@@ -47,7 +48,10 @@ class Content:
         page_tags = tuple((t["pageId"], t["name"]) for t in content.get("pageTags") or []
                           if isinstance(t, dict) and t.get("pageId") and t.get("name"))
         last = ((content.get("cPages") or {}).get("lastOpened") or {}).get("value")
-        return cls(file_type, len(pages) or count, tag_names(content), page_tags, pages, last or None)
+        # The tablet spells it "modifed".
+        modified = tuple((p["id"], t) for p in (content.get("cPages") or {}).get("pages") or []
+                         if isinstance(p, dict) and p.get("id") and (t := _ms(p.get("modifed"))) is not None)
+        return cls(file_type, len(pages) or count, tag_names(content), page_tags, pages, last or None, modified)
 
 
 def tag_names(content: dict) -> tuple[str, ...]:
@@ -90,6 +94,14 @@ class Node:
     @property
     def modified(self) -> float | None:
         return _ms(self.metadata.get("lastModified"))
+
+    @property
+    def created(self) -> float | None:
+        return _ms(self.metadata.get("createdTime"))
+
+    def page_modified(self, page_id: str) -> float | None:
+        """When the tablet last changed a page, by its own clock."""
+        return dict(self.content.page_modified).get(page_id)
 
     @property
     def opened(self) -> float | None:

@@ -37,7 +37,7 @@
   // { RETENTION_DAYS: '180' }. They win over
   // keys of the same name in `secretName`. Poller knobs: RM_NOTIFICATIONS_URL
   // (cloud websocket; 'off' for timer polling), POLL_FALLBACK_S, POLL_INTERVAL_S,
-  // TEXT_INDEX ('off'), TEXT_INDEX_MAX_MB.
+  // TEXT_INDEX ('off'), TEXT_INDEX_MAX_MB, STROKE_TIMING ('uniform').
   env: {},
 
   // DATA_DIR: the SQLite file when `database` is null, which needs
