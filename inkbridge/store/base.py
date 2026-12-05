@@ -281,6 +281,83 @@ class Store(ABC):
         rows = self._fetch("SELECT items FROM page_items WHERE hash = ?", (h,))
         return json.loads(rows[0]["items"]) if rows else None
 
+    # --- strokes ------------------------------------------------------------------------------
+    # Kept for good: `prune` leaves them alone.
+
+    def stroke_import_start(self, at: float) -> float:
+        """When the import of the ink already on the tablet started: `at`, unless it started before."""
+        self._execute("INSERT INTO stroke_import (id, started_at) VALUES (1, ?) ON CONFLICT (id) DO NOTHING", (at,))
+        return self._fetch("SELECT started_at FROM stroke_import WHERE id = 1")[0]["started_at"]
+
+    def stroke_pages(self, rm_uuid: str | None = None) -> dict[tuple[str, str], dict[str, Any]]:
+        """(rm_uuid, page ID) -> {ink, modified, recorded_at}: what was last recorded of each page."""
+        sql, params = "SELECT * FROM stroke_pages", ()
+        if rm_uuid is not None:
+            sql, params = sql + " WHERE rm_uuid = ?", (rm_uuid,)
+        return {(r["rm_uuid"], r["page_id"]): r for r in self._fetch(sql, params)}
+
+    def stroke_states(self, rm_uuid: str, page_id: str) -> dict[str, float | None]:
+        """Stroke ID -> when it was seen gone (None: still there), for one page."""
+        return {r["stroke_id"]: r["removed_at"] for r in self._fetch(
+            "SELECT stroke_id, removed_at FROM strokes WHERE rm_uuid = ? AND page_id = ?", (rm_uuid, page_id))}
+
+    def strokes_record(self, rm_uuid: str, page_id: str, ink: str, modified: float | None,
+                       added: Sequence[dict[str, Any]], removed: Iterable[str], back: Iterable[str], at: float) -> None:
+        """One page as of its strokes file `ink`, in one transaction: the strokes `added` (rows of
+        `strokes` without rm_uuid and page_id), those seen gone and those `back` (an undone erase)."""
+        def op(execute) -> None:
+            for row in added:
+                row = {"rm_uuid": rm_uuid, "page_id": page_id, **row}
+                execute(f"INSERT INTO strokes ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)}) "
+                        "ON CONFLICT (rm_uuid, page_id, stroke_id) DO NOTHING", tuple(row.values()))
+            for sid in removed:
+                execute("UPDATE strokes SET removed_at = ? WHERE rm_uuid = ? AND page_id = ? AND stroke_id = ? "
+                        "AND removed_at IS NULL", (at, rm_uuid, page_id, sid))
+            for sid in back:
+                execute("UPDATE strokes SET removed_at = NULL WHERE rm_uuid = ? AND page_id = ? AND stroke_id = ?",
+                        (rm_uuid, page_id, sid))
+            execute("INSERT INTO stroke_pages (rm_uuid, page_id, ink, modified, recorded_at) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT (rm_uuid, page_id) DO UPDATE SET ink = excluded.ink, modified = excluded.modified, "
+                    "recorded_at = excluded.recorded_at", (rm_uuid, page_id, ink, modified, at))
+
+        self._transaction(op)
+
+    def strokes_gone(self, rm_uuid: str, at: float) -> int:
+        """Mark the strokes of a document deleted for good as gone."""
+        return self._execute("UPDATE strokes SET removed_at = ? WHERE rm_uuid = ? AND removed_at IS NULL",
+                             (at, rm_uuid))
+
+    def strokes(self, rm_uuid: str, page_id: str | None = None, *, removed: bool = False,
+                ink: str | None = None) -> list[dict[str, Any]]:
+        """A document's strokes (or a page's, or one batch's), in the order they were written; with
+        `removed`, those seen gone too."""
+        sql, params = "SELECT * FROM strokes WHERE rm_uuid = ?", [rm_uuid]
+        for column, value in (("page_id", page_id), ("ink", ink)):
+            if value is not None:
+                sql += f" AND {column} = ?"
+                params.append(value)
+        if not removed:
+            sql += " AND removed_at IS NULL"
+        rows = self._fetch(sql + " ORDER BY page_id, counter, author", params)
+        for r in rows:
+            r["points"] = bytes(r["points"])
+            r["hidden"] = bool(r["hidden"])
+        return rows
+
+    def stroke_batches(self) -> list[dict[str, Any]]:
+        """Every batch: strokes first seen together on a page. {rm_uuid, page_id, ink}."""
+        return self._fetch("SELECT DISTINCT rm_uuid, page_id, ink FROM strokes ORDER BY rm_uuid, page_id, ink")
+
+    def stroke_times_set(self, rm_uuid: str, page_id: str, times: Sequence[tuple[str, float, float]],
+                         timing: str) -> None:
+        """Estimates (stroke ID, t_start, t_end) made by the strategy `timing`."""
+        def op(execute) -> None:
+            for sid, t0, t1 in times:
+                execute("UPDATE strokes SET t_start = ?, t_end = ?, timing = ? "
+                        "WHERE rm_uuid = ? AND page_id = ? AND stroke_id = ?", (t0, t1, timing, rm_uuid, page_id, sid))
+
+        self._transaction(op)
+
     # --- transcripts --------------------------------------------------------------------------
 
     def transcript_put(self, rm_uuid: str, page_id: str, kind: str, ink: str, text: str,

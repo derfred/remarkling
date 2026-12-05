@@ -53,6 +53,8 @@ class Settings:
     # The poller indexes the text of the whole library ("off" stops it); larger PDFs are left out.
     text_index: bool = field(default_factory=lambda: _env("TEXT_INDEX", "on").lower() not in ("off", "0", "false", "no"))
     text_index_max_mb: float = field(default_factory=lambda: float(_env("TEXT_INDEX_MAX_MB", "80")))
+    # How the time of each stroke is estimated inside the window it was written in (tablet/timing.py).
+    stroke_timing: str = field(default_factory=lambda: _env("STROKE_TIMING", "uniform"))
 
     @property
     def db_path(self) -> Path:

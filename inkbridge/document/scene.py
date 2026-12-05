@@ -10,6 +10,7 @@ v6 pages the tablet has already removed what they erased from the strokes undern
 from __future__ import annotations
 
 import io
+import struct
 from dataclasses import dataclass, field, replace
 
 from rmscene import read_tree
@@ -189,3 +190,81 @@ def item_ids(rm_bytes: bytes) -> dict[str, list[str]]:
 
     walk(read_tree(io.BytesIO(rm_bytes)).root)
     return {"strokes": strokes, "highlights": highlights}
+
+
+# A stroke's points as stored: the tablet's own (v2) layout, so nothing is lost: x, y (float32),
+# speed, width (uint16, x 4 as in rmscene), direction, pressure (uint8), little-endian. Pages from
+# old firmware (v1 points) are rounded to it.
+POINT = struct.Struct("<2f2H2B")
+
+
+@dataclass
+class StrokeRecord:
+    """A pen stroke as it is kept in the store: everything the page says about it, untransformed but
+    for its group's x offset (as in `parse_page`)."""
+
+    id: str  # "<author>:<counter>"
+    author: int
+    counter: int  # the tablet counts items up as they are made: the order of writing
+    tool: int
+    color: int
+    rgba: int | None  # 0xRRGGBBAA, for colours the palette lacks
+    thickness: float
+    anchor: str | None  # ID of the text character its group hangs from
+    hidden: bool  # on a hidden layer
+    points: bytes  # a POINT per sample
+    bbox: tuple[float, float, float, float]  # x0, y0, x1, y1
+
+    @property
+    def n_points(self) -> int:
+        return len(self.points) // POINT.size
+
+    @property
+    def order(self) -> tuple[int, int]:
+        return (self.counter, self.author)
+
+
+def pack_points(points: list[tuple[float, float, float, float, float, float]]) -> bytes:
+    """(x, y, speed, direction, width, pressure) per point, as in `Sample`, to POINT records."""
+    def u(v: float, top: int) -> int:
+        return min(max(int(round(v)), 0), top)
+
+    return b"".join(POINT.pack(x, y, u(sp, 0xFFFF), u(w, 0xFFFF), u(d, 0xFF), u(pr, 0xFF))
+                    for x, y, sp, d, w, pr in points)
+
+
+def unpack_points(data: bytes) -> list[tuple[float, float, float, float, float, float]]:
+    """POINT records back to (x, y, speed, direction, width, pressure)."""
+    return [(x, y, sp, d, w, pr) for x, y, sp, w, d, pr in POINT.iter_unpack(data)]
+
+
+def stroke_records(rm_bytes: bytes) -> list[StrokeRecord]:
+    """Every pen stroke of a page, hidden layers included, eraser strokes not: the strokes `item_ids`
+    names, in the order they were written."""
+    out: list[StrokeRecord] = []
+
+    def walk(group: si.Group, dx: float, anchor: CrdtId | None, hidden: bool) -> None:
+        dx += group.anchor_origin_x.value if group.anchor_origin_x is not None else 0.0
+        if group.anchor_id is not None and group.anchor_id.value not in SPECIAL_ANCHORS:
+            anchor = group.anchor_id.value
+        hidden = hidden or not _visible(group)
+        for item_id, item in group.children.items():
+            if isinstance(item, si.Group):
+                walk(item, dx, anchor, hidden)
+            elif isinstance(item, si.Line) and item.tool not in ERASERS and item.points:
+                pts = [(p.x + dx, p.y, p.speed, p.direction, p.width, p.pressure) for p in item.points]
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                rgba = None
+                if item.color_rgba:
+                    r, g, b, a = item.color_rgba
+                    rgba = (r << 24) | (g << 16) | (b << 8) | a
+                out.append(StrokeRecord(
+                    id=_id(item_id), author=item_id.part1, counter=item_id.part2, tool=int(item.tool),
+                    color=int(item.color), rgba=rgba, thickness=item.thickness_scale or 1.0,
+                    anchor=_id(anchor) if anchor is not None else None, hidden=hidden,
+                    points=pack_points(pts), bbox=(min(xs), min(ys), max(xs), max(ys)),
+                ))
+
+    walk(read_tree(io.BytesIO(rm_bytes)).root, 0.0, None, False)
+    out.sort(key=lambda s: s.order)
+    return out

@@ -1,4 +1,4 @@
-"""Command line: inkbridge push | register | serve | poller. Everything else is the HTTP API (server/guide.md)."""
+"""Command line: inkbridge push | register | serve | poller | strokes. Everything else is the HTTP API (server/guide.md)."""
 
 from __future__ import annotations
 
@@ -54,6 +54,19 @@ async def _register(args) -> None:
     print(token)
 
 
+async def _retime(args) -> None:
+    from .bridge import get_bridge
+    from .tablet.strokes import retime
+
+    bridge = get_bridge()
+    try:
+        name = args.strategy or bridge.settings.stroke_timing
+        count = await asyncio.to_thread(retime, bridge.store, name)
+        print(json.dumps({"strokes": count, "timing": name}))
+    finally:
+        await bridge.aclose()
+
+
 def main(argv: list[str] | None = None) -> None:
     load_dotenv(find_dotenv(usecwd=True))
     parser = argparse.ArgumentParser(prog="inkbridge")
@@ -77,6 +90,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--port", type=int, default=8000)
 
     sub.add_parser("poller", help="run the background poller")
+
+    p = sub.add_parser("strokes", help="the strokes kept in the store")
+    strokes_sub = p.add_subparsers(dest="strokes_cmd", required=True)
+    p = strokes_sub.add_parser("retime", help="estimate when every stroke was written again, with a strategy")
+    p.add_argument("--strategy", default=None, help="a strategy in tablet/timing.py; default STROKE_TIMING")
+    p.set_defaults(func=_retime)
 
     args = parser.parse_args(argv)
     logs.setup(logging.DEBUG if args.verbose else None)
