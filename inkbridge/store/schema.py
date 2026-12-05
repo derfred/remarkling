@@ -174,6 +174,24 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE schema_version ADD COLUMN compatible INTEGER NOT NULL DEFAULT 0 -- newest BREAKING step applied
     """,
+    # 8: the strokes themselves, as the change feed first saw them. A .rm file carries the order of a
+    # page's strokes but not their time, so each stroke is stored with the observation it was first
+    # seen in (`at`); `seq` keeps the order within one observation. Kept indefinitely (not pruned):
+    # the cloud's .rm files stay the geometry of record, this adds the timing.
+    """
+    CREATE TABLE IF NOT EXISTS strokes (
+      rm_uuid TEXT NOT NULL,
+      page_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,                                               -- "<author>:<counter>", stable across syncs
+      kind    TEXT NOT NULL,                                               -- stroke | highlight
+      seq     INTEGER NOT NULL,                                            -- the item's place in the page when first seen
+      ink     TEXT NOT NULL,                                               -- the .rm hash it was first seen in
+      at      {float} NOT NULL,                                            -- when the bridge first saw it (not pen time)
+      data    TEXT NOT NULL,                                               -- JSON: pen points etc., see scene.ink_records
+      PRIMARY KEY (rm_uuid, page_id, item_id)
+    );
+    CREATE INDEX IF NOT EXISTS strokes_doc ON strokes(rm_uuid, at, seq)
+    """,
 ]
 # The numbers (1-based) of the steps that releases without them cannot run with.
 BREAKING: set[int] = set()
