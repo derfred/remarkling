@@ -43,7 +43,7 @@ inkbridge/
     library.py     # every document and folder: lookup by reference, listing, filters
     organise.py    # rename, move, tag, pin, trash, restore
     changes.py     # the change feed: compares the library with the last state, records and serves events
-    ink.py         # ink versions, stroke IDs
+    ink.py         # ink versions, stroke IDs, the stored strokes with their first-seen time
     naming.py      # titles and the doc ID in them
   push/            # the push pipeline: content in, a document on the tablet out
     pusher.py      # Pusher: record, upload, undo; adding pages
@@ -121,8 +121,19 @@ reaching back behind the cursor if need be: what is ready is always a prefix in 
 reported twice or lost. Use one `quiet` per cursor.
 
 Events, ink versions and stroke lists are kept `RETENTION_DAYS` (90). A cursor that reaches back
-further is answered with `missed`, an ink version with 404. Transcripts, contexts and the text index
-are not pruned.
+further is answered with `missed`, an ink version with 404. Transcripts, contexts, the text index and
+the stored strokes (below) are not pruned.
+
+### Stored strokes
+
+A `.rm` file carries the order of a page's strokes but not their time, so the feed stores every pen
+item it first sees in the `strokes` table, stamped with `at`, the time of the observation the sync
+arrived in. Strokes first seen in one sync share that `at` and keep their file order in `seq`; the
+geometry itself stays in the cloud's `.rm` files, the database adds the timing. They are read back at
+`GET /api/docs/{doc}/strokes` (`since`: an ISO time or epoch seconds, `page`, `limit`) or with MCP
+`read(doc, what="strokes")`: each stroke with its `id`, `kind` (stroke | highlight), `page`, `at`,
+`ink` (the `.rm` hash it was first seen in) and pen data (`points` as [x, y, pressure, speed, width,
+direction] in .rm units, `tool`, `color`, `thickness`; highlights `text`, `rects`).
 
 ### The text index
 

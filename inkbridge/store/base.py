@@ -281,6 +281,35 @@ class Store(ABC):
         rows = self._fetch("SELECT items FROM page_items WHERE hash = ?", (h,))
         return json.loads(rows[0]["items"]) if rows else None
 
+    # --- strokes --------------------------------------------------------------------------------
+    # The pen items of pages as the change feed first saw them, each with the time of that observation.
+
+    def stroke_put_many(self, rows: Iterable[tuple[str, str, str, str, int, str, float, str]]) -> None:
+        """Store strokes just seen: (rm_uuid, page_id, item_id, kind, seq, ink, at, data JSON). One
+        already known keeps its first `at`: the first sighting wins."""
+        rows = list(rows)
+        if rows:
+            self._execute_many(
+                "INSERT INTO strokes (rm_uuid, page_id, item_id, kind, seq, ink, at, data) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (rm_uuid, page_id, item_id) DO NOTHING",
+                rows,
+            )
+
+    def strokes_get(self, rm_uuid: str, page_id: str | None = None, since: float | None = None,
+                    limit: int = 2000) -> list[dict[str, Any]]:
+        """A document's stored strokes, oldest first. `since` leaves out those first seen before that
+        time. `data` comes back parsed."""
+        where, params = ["rm_uuid = ?"], [rm_uuid]
+        if page_id is not None:
+            where.append("page_id = ?")
+            params.append(page_id)
+        if since is not None:
+            where.append("at >= ?")
+            params.append(since)
+        rows = self._fetch(f"SELECT * FROM strokes WHERE {' AND '.join(where)} "
+                           "ORDER BY at, page_id, seq LIMIT ?", [*params, limit])
+        return [{**r, "data": json.loads(r["data"])} for r in rows]
+
     # --- transcripts --------------------------------------------------------------------------
 
     def transcript_put(self, rm_uuid: str, page_id: str, kind: str, ink: str, text: str,

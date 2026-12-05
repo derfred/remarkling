@@ -13,6 +13,7 @@ shorter than that is one event: a reader then sees finished writing.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Collection
@@ -133,35 +134,61 @@ class Feed:
 
     async def _ink(self, node: Node, old: dict[str, str], new: dict[str, str]) -> dict[str, Any]:
         """An ink event's data. Costs at most two blob fetches per changed page: its strokes file
-        before (still in the cloud this soon after) and after."""
+        before (still in the cloud this soon after) and after. The items a page gained are stored
+        as strokes, stamped with this observation's time: a .rm file carries their order, not
+        their time."""
         self.store.ink_version_put(node.uuid, ink.version_of(old), old)
         self.store.ink_version_put(node.uuid, ink.version_of(new), new)
+        at = now()
         numbers = {p: i for i, (p, _) in enumerate(node.content.pages, start=1)}
         pages = []
         for page in sorted(old.keys() | new.keys(), key=lambda p: (numbers.get(p, 10**6), p)):
             if old.get(page) == new.get(page):
                 continue
             entry: dict[str, Any] = {"id": page, "number": numbers.get(page)}
-            before = await self._items(node.uuid, page, old.get(page))
-            after = await self._items(node.uuid, page, new.get(page))
+            before, _ = await self._items(node.uuid, page, old.get(page))
+            after, data = await self._items(node.uuid, page, new.get(page))
             if before is not None and after is not None:
                 entry |= ink.compare(before, after)
+                await self._record(node.uuid, page, new[page], ink.added_ids(before, after), data, at)
             pages.append(entry)
         return {"from": ink.version_of(old), "to": ink.version_of(new), "pages": pages}
 
-    async def _items(self, uuid: str, page: str, h: str | None) -> dict[str, list[str]] | None:
+    async def _record(self, uuid: str, page: str, h: str, added: set[str], data: bytes | None, at: float) -> None:
+        """Store a page's newly added items as strokes with `at`, when they were first seen. The
+        strokes file has no time of its own; `at` is the observation's, so everything first seen in
+        one sync shares it, in file order (`seq`)."""
+        if not added:
+            return
+        if data is None:  # the file's items were already known, so its bytes were not fetched
+            try:
+                data = await self.transport.get_blob(h, f"{uuid}/{page}.rm")
+            except CloudError:
+                log.warning("strokes file gone", extra={"rm_uuid": uuid, "page_id": page})
+                return
+        try:
+            found = await asyncio.to_thread(ink.records, data, added)
+        except Exception:  # a strokes file we cannot parse should not stop the feed
+            log.warning("could not read strokes", extra={"rm_uuid": uuid, "page_id": page}, exc_info=True)
+            return
+        self.store.stroke_put_many(
+            [(uuid, page, r["id"], r["kind"], r["seq"], h, at, json.dumps(r["data"])) for r in found]
+        )
+
+    async def _items(self, uuid: str, page: str, h: str | None) -> tuple[dict[str, list[str]] | None, bytes | None]:
+        """The item IDs of a strokes file, and its bytes if they had to be fetched for that."""
         if h is None:
-            return {"strokes": [], "highlights": []}
+            return {"strokes": [], "highlights": []}, None
         if (found := ink.items(self.store, h)) is not None:
-            return found
+            return found, None
         try:
             data = await self.transport.get_blob(h, f"{uuid}/{page}.rm")
-            return await asyncio.to_thread(ink.items, self.store, h, data)
+            return await asyncio.to_thread(ink.items, self.store, h, data), data
         except CloudError:
             log.warning("strokes file gone", extra={"rm_uuid": uuid, "page_id": page})
         except Exception:  # a strokes file we cannot parse should not stop the feed
             log.warning("could not read strokes", extra={"rm_uuid": uuid, "page_id": page}, exc_info=True)
-        return None
+        return None, None
 
     # --- reading ------------------------------------------------------------------------------
 

@@ -335,6 +335,26 @@ class Reader:
                 out["pages"].append(entry | found)
         return out
 
+    def strokes(self, node: Node, since: float | None = None, page: int | str | None = None,
+                limit: int = 2000) -> dict[str, Any]:
+        """The strokes the change feed has stored for a document, oldest first, each with `at`, when
+        the bridge first saw it, and `seq`, its place in the page then. A .rm file carries the
+        order of the strokes but not their time, so `at` is the sync observation they arrived in:
+        everything first seen in one sync shares it. `since` is a time (epoch or ISO) to start from."""
+        if node.folder:
+            raise BadRequest(f"{node.path} is a folder")
+        page_id = node.page_id(page) if page is not None else None
+        rows = self.store.strokes_get(node.uuid, page_id=page_id, since=since, limit=limit)
+        numbers = {pid: i for i, (pid, _) in enumerate(node.content.pages, start=1)}
+        return {
+            "uuid": node.uuid, "name": node.title, "since": iso(since), "count": len(rows),
+            "strokes": [
+                {"page": numbers.get(r["page_id"]), "page_id": r["page_id"], "id": r["item_id"],
+                 "kind": r["kind"], "seq": r["seq"], "at": iso(r["at"]), "ink": r["ink"], **r["data"]}
+                for r in rows
+            ],
+        }
+
     async def png(self, node: Node, page: int | str, *, width: int | None = None, top: float | None = None,
                   bottom: float | None = None, ink: bool = True, since: str | None = None) -> bytes:
         """A page, or a band of it, as a PNG. With `since`, ink it had then is drawn pale."""

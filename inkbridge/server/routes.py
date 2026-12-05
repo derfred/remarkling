@@ -85,6 +85,15 @@ async def ink(doc: str, since: str | None = None, pages: str | None = None, deta
     return await get_bridge().reader.ink(await _node(doc), since, pages, detail)
 
 
+@router.get("/docs/{doc}/strokes")
+async def strokes(doc: str, page: str | None = None, since: str | None = None,
+                  limit: int = Query(2000, ge=1, le=10000)):
+    """The strokes the change feed has stored for the document, oldest first, each with `at`, when it
+    was first seen (the tablet's .rm files carry order, not time), and its pen data."""
+    node = await _node(doc)
+    return get_bridge().reader.strokes(node, since=parse_time(since, "since"), page=page, limit=limit)
+
+
 @router.get("/docs/{doc}/pages")
 async def pages(doc: str):
     """Every page as rendered, in tablet order: number, page ID, the PDF page behind it, ink, size in points."""

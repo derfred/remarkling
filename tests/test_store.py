@@ -110,6 +110,25 @@ def test_own_writes_and_ink(store):
     assert store.page_items_get("h") and store.page_items_get("old") is None  # a kept version still names h
 
 
+def test_strokes(store):
+    rows = [("u", "p1", "1:100", "stroke", 0, "h1", 10.0, '{"points": []}'),
+            ("u", "p1", "1:500", "highlight", 1, "h1", 10.0, '{"text": "hi"}'),
+            ("u", "p2", "1:100", "stroke", 0, "h2", 20.0, "{}")]
+    store.stroke_put_many(rows)
+    store.stroke_put_many([("u", "p1", "1:100", "stroke", 0, "h9", 99.0, "{}")])  # first sighting wins
+    got = store.strokes_get("u")
+    assert [(r["page_id"], r["item_id"], r["kind"], r["seq"], r["ink"], r["at"]) for r in got] == [
+        ("p1", "1:100", "stroke", 0, "h1", 10.0), ("p1", "1:500", "highlight", 1, "h1", 10.0),
+        ("p2", "1:100", "stroke", 0, "h2", 20.0)]
+    assert got[0]["data"] == {"points": []} and got[1]["data"] == {"text": "hi"}
+    assert [r["item_id"] for r in store.strokes_get("u", page_id="p2")] == ["1:100"]
+    assert [(r["page_id"], r["item_id"]) for r in store.strokes_get("u", since=15.0)] == [("p2", "1:100")]
+    assert len(store.strokes_get("u", since=10.0, limit=2)) == 2
+    assert store.strokes_get("v") == []
+    store.prune(1000.0)  # strokes are the record, not pruned
+    assert len(store.strokes_get("u")) == 3
+
+
 def test_transcripts_and_info(store):
     store.transcript_put("u", "p1", "text", "h1", "caf\x00é \ud800", {"n": [1]}, "claude")
     store.transcript_put("u", "p1", "text", "h1", "second", None, None)
