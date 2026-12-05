@@ -43,7 +43,8 @@ inkbridge/
     library.py     # every document and folder: lookup by reference, listing, filters
     organise.py    # rename, move, tag, pin, trash, restore
     changes.py     # the change feed: compares the library with the last state, records and serves events
-    ink.py         # ink versions, stroke IDs, the stored strokes with their first-seen time
+    ink.py         # ink versions, stroke IDs
+    strokes.py     # every stroke kept, with when it was first seen; the import of earlier ink
     naming.py      # titles and the doc ID in them
   push/            # the push pipeline: content in, a document on the tablet out
     pusher.py      # Pusher: record, upload, undo; adding pages
@@ -66,7 +67,7 @@ inkbridge/
     explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
     files.py       # download names and headers
   web/             # built cache explorer UI (from web/ at the repo root; not in git)
-  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index
+  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index, imports strokes
   cli.py           # inkbridge push|register|serve|poller
   config.py, errors.py, logs.py
 web/               # cache explorer UI: Svelte 5 + Tailwind CSS 4, built by Vite into inkbridge/web
@@ -124,16 +125,54 @@ Events, ink versions and stroke lists are kept `RETENTION_DAYS` (90). A cursor t
 further is answered with `missed`, an ink version with 404. Transcripts, contexts, the text index and
 the stored strokes (below) are not pruned.
 
-### Stored strokes
+### Stored strokes: the data model
 
-A `.rm` file carries the order of a page's strokes but not their time, so the feed stores every pen
-item it first sees in the `strokes` table, stamped with `at`, the time of the observation the sync
-arrived in. Strokes first seen in one sync share that `at` and keep their file order in `seq`; the
-geometry itself stays in the cloud's `.rm` files, the database adds the timing. They are read back at
-`GET /api/docs/{doc}/strokes` (`since`: an ISO time or epoch seconds, `page`, `limit`) or with MCP
-`read(doc, what="strokes")`: each stroke with its `id`, `kind` (stroke | highlight), `page`, `at`,
-`ink` (the `.rm` hash it was first seen in) and pen data (`points` as [x, y, pressure, speed, width,
-direction] in .rm units, `tool`, `color`, `thickness`; highlights `text`, `rects`).
+A `.rm` file carries the order of a page's strokes — each item's ID is `<author>:<counter>`, and the
+tablet counts counters up as it writes — but not their time. So the change feed stores every pen item
+it first sees, and the time it adds is `at`, the observation the sync arrived in. Strokes first seen in
+one sync share that `at`; their write order within it is the `counter`. The geometry itself stays in the
+cloud's `.rm` files; the database adds the ordering and the timing. Stored strokes are kept for good
+(not pruned).
+
+In the store (migration 8), three tables:
+
+- `strokes(rm_uuid, page_id, item_id)` — one row per pen item, primary key `(rm_uuid, page_id, item_id)`:
+  `author` and `counter` (the ID split, so write order is `ORDER BY counter, author`), `kind`
+  (`stroke` | `highlight`), `ink` (the `.rm` hash it was first seen in), `origin` (`sync`: from the
+  change feed, `import`: ink that was already on the tablet, see below), `at` (when the bridge first
+  saw it — not pen time), `removed_at` (when it was seen gone: erased, undone, or the document deleted;
+  an undo clears it), and `data` (JSON, see below). The first sighting wins: a stroke already known
+  keeps its `at`. Index: `(rm_uuid, at, counter, author)`.
+- `stroke_pages(rm_uuid, page_id)` — the `.rm` hash last recorded of each page (`ink`, `""` for none) and
+  when (`recorded_at`); what the importer uses to find pages never recorded.
+- `stroke_import(id=1)` — `started_at`, when the import of pre-existing ink began; all of it is dated
+  to that.
+
+A stroke's `data` is JSON from `scene.ink_records`: for a stroke, `tool`, `color`, `rgb`, `thickness`,
+`highlighter`, `anchor` (the text character its group hangs from, if any) and `points` — one
+`[x, y, pressure, speed, width, direction]` per sample, in .rm units, group x-offsets applied (the
+same shape the reader's `ink?detail=strokes` gives). For a highlight, `text`, `color`, `rgb`, `rects`.
+Hidden layers and erasers are left out, as in the renderer; a stroke on a hidden layer is recorded when
+the layer is shown. All of it is in the tablet's own units, unrounded.
+
+The importer: the poller works through the library in the background after each poll, one document at a
+time (`Strokes.step`), and records the pages the feed never saw change — dated to the import's start
+(`origin = "import"`). When the feed changes a page it has not recorded yet, it imports that page's
+earlier ink first, so the new strokes are still told apart from the old.
+
+Over the API, `GET /api/docs/{doc}/strokes?since=&page=&removed=&limit=` (or MCP
+`read(doc, what="strokes")`) answers `{"uuid", "name", "since", "removed", "count", "strokes": [...]}`
+with the rows by first-seen time then write order, each flattened:
+
+```json
+{"page": 1, "page_id": "…", "id": "1:102", "kind": "stroke", "origin": "sync",
+ "at": "2026-12-06T10:15:30Z", "ink": "<the .rm hash>",
+ "tool": 17, "color": "black", "rgb": [0, 0, 0], "thickness": 1.0, "highlighter": false,
+ "points": [[404.0, 812.0, 100, 0, 8, 0], …]}
+```
+
+`since` is a time (ISO or epoch seconds) to start from, `page` a number or page ID, `limit` at most
+10,000. Gone strokes are left out unless `removed=true`, and then come with `removed_at`.
 
 ### The text index
 

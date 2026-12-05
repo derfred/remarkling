@@ -37,13 +37,6 @@ def compare(old: dict[str, list[str]], new: dict[str, list[str]]) -> dict[str, A
     return {"added": len(after - before), "removed": len(before - after)}
 
 
-def added_ids(old: dict[str, list[str]], new: dict[str, list[str]]) -> set[str]:
-    """The item IDs a page gained between two versions of it."""
-    before, after = set(old["strokes"]) | set(old["highlights"]), set(new["strokes"]) | set(new["highlights"])
-    return after - before
-
-
-def records(data: bytes, only: set[str] | None = None) -> list[dict[str, Any]]:
-    """The storable records of a strokes file's items (see scene.ink_records), only those whose ID
-    is in `only` if given."""
-    return [r for r in ink_records(data) if only is None or r["id"] in only]
+def records(data: bytes) -> list[dict[str, Any]]:
+    """The storable records of a strokes file's items (see scene.ink_records), in page order."""
+    return ink_records(data)

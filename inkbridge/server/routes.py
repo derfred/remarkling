@@ -86,12 +86,14 @@ async def ink(doc: str, since: str | None = None, pages: str | None = None, deta
 
 
 @router.get("/docs/{doc}/strokes")
-async def strokes(doc: str, page: str | None = None, since: str | None = None,
+async def strokes(doc: str, page: str | None = None, since: str | None = None, removed: bool = False,
                   limit: int = Query(2000, ge=1, le=10000)):
-    """The strokes the change feed has stored for the document, oldest first, each with `at`, when it
-    was first seen (the tablet's .rm files carry order, not time), and its pen data."""
+    """The strokes stored for the document, by first-seen time then write order, each with `at`, when
+    it was first seen (the tablet's .rm files carry order, not time), `origin` (sync | import), and
+    its pen data. removed=true includes strokes seen gone (erased, undone), with `removed_at`."""
     node = await _node(doc)
-    return get_bridge().reader.strokes(node, since=parse_time(since, "since"), page=page, limit=limit)
+    return get_bridge().reader.strokes(node, since=parse_time(since, "since"), page=page, removed=removed,
+                                       limit=limit)
 
 
 @router.get("/docs/{doc}/pages")

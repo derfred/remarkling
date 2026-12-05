@@ -335,22 +335,25 @@ class Reader:
                 out["pages"].append(entry | found)
         return out
 
-    def strokes(self, node: Node, since: float | None = None, page: int | str | None = None,
-                limit: int = 2000) -> dict[str, Any]:
-        """The strokes the change feed has stored for a document, oldest first, each with `at`, when
-        the bridge first saw it, and `seq`, its place in the page then. A .rm file carries the
-        order of the strokes but not their time, so `at` is the sync observation they arrived in:
-        everything first seen in one sync shares it. `since` is a time (epoch or ISO) to start from."""
+    def strokes(self, node: Node, since: float | None = None, page: int | str | None = None, *,
+                removed: bool = False, limit: int = 2000) -> dict[str, Any]:
+        """The strokes stored for a document, by first-seen time then write order, each with `at`,
+        when the bridge first saw it, and `origin` (sync | import). A .rm file carries the order of
+        the strokes but not their time, so `at` is the sync observation they arrived in: everything
+        first seen in one sync shares it. `since` is a time (epoch or ISO) to start from; with
+        `removed`, strokes seen gone (erased, undone) come too, with `removed_at`."""
         if node.folder:
             raise BadRequest(f"{node.path} is a folder")
         page_id = node.page_id(page) if page is not None else None
-        rows = self.store.strokes_get(node.uuid, page_id=page_id, since=since, limit=limit)
+        rows = self.store.strokes_get(node.uuid, page_id=page_id, since=since, removed=removed, limit=limit)
         numbers = {pid: i for i, (pid, _) in enumerate(node.content.pages, start=1)}
         return {
-            "uuid": node.uuid, "name": node.title, "since": iso(since), "count": len(rows),
+            "uuid": node.uuid, "name": node.title, "since": iso(since), "removed": removed, "count": len(rows),
             "strokes": [
                 {"page": numbers.get(r["page_id"]), "page_id": r["page_id"], "id": r["item_id"],
-                 "kind": r["kind"], "seq": r["seq"], "at": iso(r["at"]), "ink": r["ink"], **r["data"]}
+                 "kind": r["kind"], "origin": r["origin"], "at": iso(r["at"]), "ink": r["ink"],
+                 **({"removed_at": iso(r["removed_at"])} if r["removed_at"] is not None else {}),
+                 **r["data"]}
                 for r in rows
             ],
         }

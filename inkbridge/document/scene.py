@@ -170,20 +170,23 @@ def parse_page(rm_bytes: bytes, pdf_page: int = 0) -> PageInk:
 
 
 def ink_records(rm_bytes: bytes) -> list[dict[str, Any]]:
-    """A page's visible pen items as storable records, in page order: {id, kind ("stroke" |
-    "highlight"), seq (the item's place in the page), data}. Points are in .rm units, group offsets
-    applied, as [x, y, pressure, speed, width, direction] like the reader's "strokes" detail.
+    """A page's visible pen items as storable records, in page order: {id, author, counter, kind
+    ("stroke" | "highlight"), data}. The item's ID is "<author>:<counter>"; the tablet counts
+    counters up as it writes, so (counter, author) is the order the strokes were written in. Points
+    are in .rm units, group offsets applied, as [x, y, pressure, speed, width, direction] like the
+    reader's "strokes" detail.
 
     A .rm file carries the order of the strokes but not their time; the caller adds when each was
     first seen. Hidden layers and erasers are left out, as in `parse_page`.
     """
     out: list[dict[str, Any]] = []
     for item, item_id, dx, anchor in _walk(read_tree(io.BytesIO(rm_bytes)).root):
+        author, counter = (int(part) for part in item_id.split(":"))
         if isinstance(item, si.Line):
             if item.tool in ERASERS or not item.points:
                 continue
             out.append({
-                "id": item_id, "kind": "stroke", "seq": len(out),
+                "id": item_id, "author": author, "counter": counter, "kind": "stroke",
                 "data": {
                     "tool": int(item.tool), "thickness": item.thickness_scale or 1.0,
                     "color": COLOR_NAMES.get(item.color, "black"), "rgb": list(_rgb(item.color_rgba, item.color)),
@@ -194,7 +197,7 @@ def ink_records(rm_bytes: bytes) -> list[dict[str, Any]]:
             })
         elif isinstance(item, si.GlyphRange):
             out.append({
-                "id": item_id, "kind": "highlight", "seq": len(out),
+                "id": item_id, "author": author, "counter": counter, "kind": "highlight",
                 "data": {
                     "text": item.text or "", "color": COLOR_NAMES.get(item.color, "yellow"),
                     "rgb": list(_rgb(getattr(item, "color_rgba", None), item.color

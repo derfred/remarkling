@@ -68,7 +68,7 @@ async def test_round_trip_through_tools(bridge, tablet, rendered):
     assert again["pages"] == [] and not images(blocks)
     stored_strokes, _ = await call("read", doc=pushed["doc_id"], what="strokes")
     assert [s["id"] for s in stored_strokes["strokes"]] == ["1:100", "1:101"]
-    assert all(s["at"].endswith("Z") and s["points"] for s in stored_strokes["strokes"])
+    assert all(s["at"].endswith("Z") and s["origin"] == "sync" and s["points"] for s in stored_strokes["strokes"])
     assert (await call("read", doc=pushed["doc_id"], what="strokes", since="2999-01-01T00:00:00Z"))[0]["count"] == 0
 
     v2, _ = await call("push", markdown="# Spec 2", replaces=pushed["doc_id"])

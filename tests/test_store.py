@@ -110,23 +110,45 @@ def test_own_writes_and_ink(store):
     assert store.page_items_get("h") and store.page_items_get("old") is None  # a kept version still names h
 
 
+def stroke(c, kind="stroke", data="{}"):
+    return {"item_id": f"1:{c}", "author": 1, "counter": c, "kind": kind, "data": data}
+
+
 def test_strokes(store):
-    rows = [("u", "p1", "1:100", "stroke", 0, "h1", 10.0, '{"points": []}'),
-            ("u", "p1", "1:500", "highlight", 1, "h1", 10.0, '{"text": "hi"}'),
-            ("u", "p2", "1:100", "stroke", 0, "h2", 20.0, "{}")]
-    store.stroke_put_many(rows)
-    store.stroke_put_many([("u", "p1", "1:100", "stroke", 0, "h9", 99.0, "{}")])  # first sighting wins
+    store.strokes_record("u", "p1", "h1", "sync", 10.0,
+                         [stroke(100, data='{"points": [[0, 0]]}'), stroke(500, "highlight", '{"text": "hi"}')], [], [])
+    store.strokes_record("u", "p1", "h1", "sync", 99.0, [stroke(100)], [], [])  # first sighting wins
+    store.strokes_record("u", "p2", "h2", "import", 20.0, [stroke(100)], [], [])
     got = store.strokes_get("u")
-    assert [(r["page_id"], r["item_id"], r["kind"], r["seq"], r["ink"], r["at"]) for r in got] == [
-        ("p1", "1:100", "stroke", 0, "h1", 10.0), ("p1", "1:500", "highlight", 1, "h1", 10.0),
-        ("p2", "1:100", "stroke", 0, "h2", 20.0)]
-    assert got[0]["data"] == {"points": []} and got[1]["data"] == {"text": "hi"}
+    assert [(r["page_id"], r["item_id"], r["kind"], r["author"], r["counter"], r["origin"], r["ink"], r["at"])
+            for r in got] == [("p1", "1:100", "stroke", 1, 100, "sync", "h1", 10.0),
+                              ("p1", "1:500", "highlight", 1, 500, "sync", "h1", 10.0),
+                              ("p2", "1:100", "stroke", 1, 100, "import", "h2", 20.0)]
+    assert got[0]["data"] == {"points": [[0, 0]]} and got[0]["removed_at"] is None
     assert [r["item_id"] for r in store.strokes_get("u", page_id="p2")] == ["1:100"]
     assert [(r["page_id"], r["item_id"]) for r in store.strokes_get("u", since=15.0)] == [("p2", "1:100")]
     assert len(store.strokes_get("u", since=10.0, limit=2)) == 2
     assert store.strokes_get("v") == []
+    assert store.stroke_states("u", "p1") == {"1:100": None, "1:500": None}
+    pages = store.stroke_pages("u")
+    assert set(pages) == {("u", "p1"), ("u", "p2")} and pages[("u", "p1")]["ink"] == "h1" and \
+        pages[("u", "p2")]["ink"] == "h2"
+
+    # erased, then undone: marked gone, then cleared
+    store.strokes_record("u", "p1", "h2", "sync", 30.0, [stroke(101)], ["1:100"], [])
+    assert store.stroke_states("u", "p1") == {"1:100": 30.0, "1:500": None, "1:101": None}
+    assert [r["item_id"] for r in store.strokes_get("u", page_id="p1")] == ["1:500", "1:101"]  # gone ones left out
+    [gone] = [r for r in store.strokes_get("u", removed=True, page_id="p1") if r["removed_at"] is not None]
+    assert gone["item_id"] == "1:100" and gone["removed_at"] == 30.0
+    store.strokes_record("u", "p1", "h3", "sync", 40.0, [], [], ["1:100"])  # the erase was undone
+    assert store.stroke_states("u", "p1")["1:100"] is None
+    assert store.strokes_get("u", removed=True, page_id="p1")[0]["item_id"] == "1:100"
+
+    assert store.strokes_gone("u", 50.0) == 4  # a deleted document: all marked gone
+    assert set(store.stroke_states("u", "p1").values()) == {50.0}
+    assert store.stroke_import_start(5.0) == 5.0 and store.stroke_import_start(9.0) == 5.0
     store.prune(1000.0)  # strokes are the record, not pruned
-    assert len(store.strokes_get("u")) == 3
+    assert len(store.strokes_get("u", removed=True)) == 4
 
 
 def test_transcripts_and_info(store):

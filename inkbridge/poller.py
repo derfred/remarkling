@@ -1,5 +1,5 @@
-"""Background loop: record what changed when the reMarkable cloud says something synced, and keep
-the text index up to date.
+"""Background loop: record what changed when the reMarkable cloud says something synced, keep
+the text index up to date, and import the strokes that were on the tablet before they were kept.
 
 The cloud's notifications websocket wakes the loop: every sync (the tablet's, or a root swap by any
 other client) sends one message. A slow timer (POLL_FALLBACK_S) covers lost messages. Without a
@@ -80,6 +80,8 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
     index_due = asyncio.Event()
     if settings.text_index:
         tasks.append(asyncio.create_task(run_index(bridge, index_due)))
+    strokes_due = asyncio.Event()
+    tasks.append(asyncio.create_task(run_strokes(bridge, strokes_due)))
     if listener:
         log.info("poller started", extra={"mode": "notifications", "poll_every_s": settings.poll_fallback_s})
     else:
@@ -108,6 +110,7 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
                     "duration_s": round(time.monotonic() - started, 3),
                 })
                 index_due.set()
+                strokes_due.set()
                 if time.time() - last_prune > 86400:
                     log.info("old events pruned", extra={"count": bridge.prune()})
                     last_prune = time.time()
@@ -134,6 +137,22 @@ async def run_index(bridge: InkBridge, due: asyncio.Event) -> None:
             log.exception("text indexing stopped until the next poll")
         if count:
             log.info("text indexed", extra={"documents": count})
+
+
+async def run_strokes(bridge: InkBridge, due: asyncio.Event) -> None:
+    """Import the strokes of documents that have none recorded, a document at a time, after each poll."""
+    while True:
+        await due.wait()
+        due.clear()
+        count = 0
+        try:
+            while await bridge.strokes.step():
+                count += 1
+                await asyncio.sleep(INDEX_PAUSE_S)
+        except Exception:
+            log.exception("stroke import stopped until the next poll")
+        if count:
+            log.info("strokes imported", extra={"documents": count})
 
 
 async def run_forever() -> None:

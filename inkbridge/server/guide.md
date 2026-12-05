@@ -25,18 +25,21 @@ Positions and "last opened" are as of the tablet's last sync.
     GET /api/docs/{doc}/text?pages=1-5    # per page: print, typed, highlights, transcripts; "next" if cut
     GET /api/docs/{doc}/ink?since=V       # ink added since version V (all without): regions with the printed text beside them
     GET /api/docs/{doc}/ink?detail=strokes          # pen points
-    GET /api/docs/{doc}/strokes?since=&page=&limit=  # every stroke stored so far, with when it was first seen
+    GET /api/docs/{doc}/strokes?since=&page=&removed=&limit=  # every stroke stored so far, with when it was first seen
     GET /api/docs/{doc}/pages/{page}.png?width=&top=&bottom=&ink=false&since=V   # image; older ink pale with since
     GET /api/docs/{doc}/render.pdf, /rmdoc, /files/{name}
 
 To read handwriting, fetch each region's image (`top`/`bottom` from its `rect`, with some margin) and look at
 it. Keep `version` from the response: it is the `since` for next time. Rects are in points on the page image.
 
-`/strokes` is the feed's own record: the tablet's .rm files carry the order of a page's strokes but not their
-time, so the poller stores every stroke it first sees, stamped with `at`, the observation the sync arrived in
-(strokes first seen in one sync share that time and keep their file order in `seq`). Each stroke comes with its
-pen data: `points` ([x, y, pressure, speed, width, direction] in .rm units), `tool`, `color`, `thickness`. `since`
-is a time (ISO or epoch seconds) to start from, `page` a number or page ID. Strokes are kept, not pruned.
+`/strokes` is the feed's own record: the tablet's .rm files carry the order of a page's strokes (the item ID's
+counter counts up as it writes) but not their time, so the poller stores every stroke it first sees, stamped
+with `at`, the observation the sync arrived in — strokes first seen in one sync share that time, in write order.
+`origin` says how it was learned: `sync` (the change feed) or `import` (ink already on the tablet, dated to when
+the import started). Each stroke comes with its pen data: `points` ([x, y, pressure, speed, width, direction] in
+.rm units), `tool`, `color`, `thickness`; highlights come as `text`/`rects`. `since` is a time (ISO or epoch
+seconds) to start from, `page` a number or page ID. An erased or undone stroke stays stored, marked with
+`removed_at`; it is left out unless `removed=true`. Strokes are kept, not pruned.
 
 ## Follow
 

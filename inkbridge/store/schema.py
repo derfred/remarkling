@@ -174,23 +174,41 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE schema_version ADD COLUMN compatible INTEGER NOT NULL DEFAULT 0 -- newest BREAKING step applied
     """,
-    # 8: the strokes themselves, as the change feed first saw them. A .rm file carries the order of a
-    # page's strokes but not their time, so each stroke is stored with the observation it was first
-    # seen in (`at`); `seq` keeps the order within one observation. Kept indefinitely (not pruned):
-    # the cloud's .rm files stay the geometry of record, this adds the timing.
+    # 8: the strokes themselves, kept for good, with when they were first seen. A .rm file carries
+    # the order of a page's strokes (the item ID's counter counts up as the tablet writes) but not
+    # their time, so each stroke is stamped with `at`, the observation it was first seen in.
+    # `origin` says how: "sync" from the change feed, "import" for ink that was already on the
+    # tablet (dated to the import's start, see stroke_import). An erased or undone stroke stays,
+    # with `removed_at`; an undo clears it. stroke_pages tracks what was last recorded of each page,
+    # so the importer can find the pages never recorded. None of it is pruned: the cloud's .rm files
+    # stay the geometry of record, this adds the timing.
     """
     CREATE TABLE IF NOT EXISTS strokes (
-      rm_uuid TEXT NOT NULL,
-      page_id TEXT NOT NULL,
-      item_id TEXT NOT NULL,                                               -- "<author>:<counter>", stable across syncs
-      kind    TEXT NOT NULL,                                               -- stroke | highlight
-      seq     INTEGER NOT NULL,                                            -- the item's place in the page when first seen
-      ink     TEXT NOT NULL,                                               -- the .rm hash it was first seen in
-      at      {float} NOT NULL,                                            -- when the bridge first saw it (not pen time)
-      data    TEXT NOT NULL,                                               -- JSON: pen points etc., see scene.ink_records
+      rm_uuid    TEXT NOT NULL,
+      page_id    TEXT NOT NULL,
+      item_id    TEXT NOT NULL,                                            -- "<author>:<counter>", stable across syncs
+      author     INTEGER NOT NULL,
+      counter    INTEGER NOT NULL,                                         -- order of writing, by the tablet
+      kind       TEXT NOT NULL,                                            -- stroke | highlight
+      ink        TEXT NOT NULL,                                            -- the .rm hash it was first seen in
+      origin     TEXT NOT NULL,                                            -- sync | import
+      at         {float} NOT NULL,                                         -- when the bridge first saw it (not pen time)
+      removed_at {float},                                                  -- seen gone (erased, undone, document deleted)
+      data       TEXT NOT NULL,                                            -- JSON: pen points etc., see scene.ink_records
       PRIMARY KEY (rm_uuid, page_id, item_id)
     );
-    CREATE INDEX IF NOT EXISTS strokes_doc ON strokes(rm_uuid, at, seq)
+    CREATE INDEX IF NOT EXISTS strokes_doc ON strokes(rm_uuid, at, counter, author);
+    CREATE TABLE IF NOT EXISTS stroke_pages (
+      rm_uuid     TEXT NOT NULL,
+      page_id     TEXT NOT NULL,
+      ink         TEXT NOT NULL,                                           -- .rm hash last recorded; "": none
+      recorded_at {float} NOT NULL,
+      PRIMARY KEY (rm_uuid, page_id)
+    );
+    CREATE TABLE IF NOT EXISTS stroke_import (
+      id         INTEGER PRIMARY KEY,                                      -- one row: 1
+      started_at {float} NOT NULL                                          -- ink already there is dated to this
+    )
     """,
 ]
 # The numbers (1-based) of the steps that releases without them cannot run with.

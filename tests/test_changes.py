@@ -4,6 +4,7 @@ import pytest
 
 from inkbridge.tablet import changes as changes_module
 from inkbridge.tablet import ink
+from inkbridge.tablet import strokes as strokes_module
 from inkbridge.errors import BadRequest
 from rmfixtures import line, notebook, rm_page, sample_pdf
 
@@ -14,11 +15,12 @@ def strokes(n):
 
 @pytest.fixture
 def clock(monkeypatch):
-    """The feed's clock."""
+    """The feed's and the strokes' clock."""
     class Clock:
         t = 1_000_000.0
 
-    monkeypatch.setattr(changes_module, "now", lambda: Clock.t)
+    for module in (changes_module, strokes_module):
+        monkeypatch.setattr(module, "now", lambda: Clock.t)
     return Clock
 
 
@@ -73,7 +75,7 @@ async def test_events_per_change(bridge, tablet, caplog):
 
 async def test_new_strokes_are_stored_with_the_time_first_seen(bridge, tablet, clock):
     u = await tablet.upload(notebook([strokes(2)]), "Notes")
-    await bridge.feed.observe()  # the first only records the state: the ink already there is not "new"
+    await bridge.feed.observe()  # the first only records the state: the ink already there is imported, not "new"
     assert bridge.store.strokes_get(u) == []
 
     clock.t += 10
@@ -81,24 +83,31 @@ async def test_new_strokes_are_stored_with_the_time_first_seen(bridge, tablet, c
                                        highlights=[("hey", (1, 2, 30, 4))]))
     await bridge.feed.observe()
     node = await bridge.library.get(u)
-    rows = bridge.store.strokes_get(u)
-    assert [(r["page_id"], r["item_id"], r["kind"], r["seq"]) for r in rows] == [
-        (page, "1:102", "stroke", 2), (page, "1:500", "highlight", 3)]
-    assert all(r["at"] == clock.t and r["ink"] == node.ink[page] for r in rows)
-    assert rows[0]["data"]["points"] == [[0, 20, 100, 0, 8, 0], [10, 20, 100, 0, 8, 0]]
-    assert rows[0]["data"]["tool"] == 17 and rows[1]["data"]["text"] == "hey"  # FINELINER_2
+    rows = bridge.store.strokes_get(u)  # by first-seen time, then write order
+    # the ink that was already on the page was imported first, the new strokes recorded as sync
+    assert [(r["item_id"], r["kind"], r["origin"]) for r in rows] == [
+        ("1:100", "stroke", "import"), ("1:101", "stroke", "import"),
+        ("1:102", "stroke", "sync"), ("1:500", "highlight", "sync")]
+    assert all(r["at"] == clock.t and r["page_id"] == page for r in rows)  # the import started with this observation
+    assert rows[2]["counter"] == 102 and rows[2]["ink"] == node.ink[page]
+    assert rows[2]["data"]["points"] == [[0, 20, 100, 0, 8, 0], [10, 20, 100, 0, 8, 0]]
+    assert rows[2]["data"]["tool"] == 17 and rows[3]["data"]["text"] == "hey"  # FINELINER_2
 
     clock.t += 5
-    await tablet.ink(u, strokes(2))  # a stroke undone: removed, so nothing stored
+    await tablet.ink(u, rm_page([line([(0, 0), (10, 0)]), line([(0, 10), (10, 10)])],
+                                highlights=[("hey", (1, 2, 30, 4))]))  # 1:102 erased: it stays, marked gone
     await bridge.feed.observe()
-    assert [r["item_id"] for r in bridge.store.strokes_get(u)] == ["1:102", "1:500"]
+    assert [r["item_id"] for r in bridge.store.strokes_get(u)] == ["1:100", "1:101", "1:500"]
+    assert bridge.store.stroke_states(u, page) == {"1:100": None, "1:101": None, "1:102": clock.t, "1:500": None}
 
     clock.t += 5
-    await tablet.ink(u, strokes(4))  # 1:102 again plus 1:103: the first sighting keeps its time
+    await tablet.ink(u, rm_page([line([(0, 10 * i), (10, 10 * i)]) for i in range(4)],
+                                highlights=[("hey", (1, 2, 30, 4))]))  # 1:102 back (undo) plus 1:103
     await bridge.feed.observe()
     rows = bridge.store.strokes_get(u)
-    assert [r["item_id"] for r in rows] == ["1:102", "1:500", "1:103"]
-    assert [r["at"] for r in rows] == [clock.t - 10, clock.t - 10, clock.t]
+    assert [r["item_id"] for r in rows] == ["1:100", "1:101", "1:102", "1:500", "1:103"]
+    assert [r["at"] for r in rows] == [clock.t - 10] * 4 + [clock.t]  # the first sighting keeps its time
+    assert bridge.store.stroke_states(u, page)["1:102"] is None  # the mark was cleared
 
 
 async def test_a_new_document_records_all_its_strokes(bridge, tablet, clock):
@@ -108,8 +117,8 @@ async def test_a_new_document_records_all_its_strokes(bridge, tablet, clock):
     other = await tablet.upload(notebook([strokes(3)]), "B")  # created with ink already on it
     await bridge.feed.observe()
     rows = bridge.store.strokes_get(other)
-    assert [r["item_id"] for r in rows] == ["1:100", "1:101", "1:102"]
-    assert all(r["at"] == clock.t for r in rows) and [r["seq"] for r in rows] == [0, 1, 2]
+    assert [r["item_id"] for r in rows] == ["1:100", "1:101", "1:102"]  # in write order (the counter)
+    assert all(r["at"] == clock.t and r["origin"] == "sync" for r in rows)
     assert (await bridge.changes(0))["events"][0]["kind"] == "created"  # and its ink event was recorded too
 
 
