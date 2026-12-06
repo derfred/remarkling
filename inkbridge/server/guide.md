@@ -86,4 +86,6 @@ PATCH takes name, folder, tags (the whole list), pinned, trashed, context, repla
 
 Store what you read: it makes handwriting searchable and saves the next agent the work. It belongs to the ink
 it was read from, and is marked stale once the page has new ink. `kind` (default "text") keeps other readings of
-a page beside it; `data` takes any JSON.
+a page beside it; `data` takes any JSON. A deployment may also run a recognizer of its own (TRANSCRIBER):
+pages are then transcribed automatically as their ink changes, and those transcripts name the recognizer as
+their author.

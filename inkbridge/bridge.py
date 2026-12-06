@@ -6,6 +6,7 @@ what changed there. What any of it means, and what to do about it, is up to the 
 
 from __future__ import annotations
 
+import logging
 from functools import cached_property
 from typing import Any
 
@@ -16,6 +17,7 @@ from .push.uploads import Uploads
 from .reading.reader import Reader
 from .reading.search import Searcher
 from .reading.textindex import TextIndex
+from .reading.transcribe import Transcriber, load_recognizer
 from .reading.transcripts import Transcripts
 from .store import Store, now, open_store
 from .tablet.changes import Feed
@@ -23,6 +25,8 @@ from .tablet.cloud import CloudTransport
 from .tablet.library import Library
 from .tablet.organise import Organiser
 from .tablet.strokes import Strokes
+
+log = logging.getLogger(__name__)
 
 
 class InkBridge:
@@ -84,6 +88,19 @@ class InkBridge:
     @cached_property
     def text_index(self) -> TextIndex:
         return TextIndex(self.transport, self.library, self.store, self.settings.text_index_max_mb)
+
+    @cached_property
+    def transcriber(self) -> Transcriber | None:
+        """The ink transcriber, if the deployment provides a recognizer (TRANSCRIBER); else None."""
+        if not self.settings.transcriber:
+            return None
+        try:
+            recognizer = load_recognizer(self.settings.transcriber)
+        except Exception:
+            log.error("could not load the transcriber; no ink will be transcribed",
+                      extra={"transcriber": self.settings.transcriber}, exc_info=True)
+            return None
+        return Transcriber(self.library, self.reader, self.store, recognizer)
 
     async def aclose(self) -> None:
         if self._transport is not None:

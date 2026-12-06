@@ -378,6 +378,20 @@ class Store(ABC):
         return self._execute("DELETE FROM transcripts WHERE rm_uuid = ? AND page_id = ? AND kind = ?",
                              (rm_uuid, page_id, kind))
 
+    def transcript_inks(self, kinds: Sequence[str]) -> dict[tuple[str, str, str], tuple[str, float]]:
+        """(rm_uuid, page_id, kind) -> (ink, updated_at) of the newest transcript row of each of these
+        kinds: the ink each page's kinds were last read at."""
+        if not kinds:
+            return {}
+        marks = ", ".join("?" for _ in kinds)
+        newest: dict[tuple[str, str, str], tuple[str, float]] = {}
+        for r in self._fetch(f"SELECT rm_uuid, page_id, kind, ink, updated_at FROM transcripts "
+                             f"WHERE kind IN ({marks})", kinds):
+            key = (r["rm_uuid"], r["page_id"], r["kind"])
+            if key not in newest or r["updated_at"] > newest[key][1]:
+                newest[key] = (r["ink"], r["updated_at"])
+        return newest
+
     # --- notes on documents -------------------------------------------------------------------
 
     def info_get(self, rm_uuid: str) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 """Background loop: record what changed when the reMarkable cloud says something synced, keep
-the text index up to date, and import the strokes that were on the tablet before they were kept.
+the text index up to date, import the strokes that were on the tablet before they were kept, and
+transcribe ink with the deployment's recognizer (TRANSCRIBER), if it provides one.
 
 The cloud's notifications websocket wakes the loop: every sync (the tablet's, or a root swap by any
 other client) sends one message. A slow timer (POLL_FALLBACK_S) covers lost messages. Without a
@@ -26,8 +27,9 @@ log = logging.getLogger("inkbridge.poller")
 DEBOUNCE_S = 2.0
 MIN_BACKOFF_S = 1.0
 MAX_BACKOFF_S = 300.0
-# Between documents the text index reads, to leave room for everything else.
-INDEX_PAUSE_S = 0.2
+# Between the background steps (text indexing, stroke import, transcription), to leave room for
+# everything else.
+STEP_PAUSE_S = 0.2
 # A connection that stayed up this long resets the reconnect backoff.
 STABLE_S = 60.0
 
@@ -81,7 +83,11 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
     if settings.text_index:
         tasks.append(asyncio.create_task(run_index(bridge, index_due)))
     strokes_due = asyncio.Event()
-    tasks.append(asyncio.create_task(run_strokes(bridge, strokes_due)))
+    transcriber = getattr(bridge, "transcriber", None)
+    transcribe_due = asyncio.Event()
+    tasks.append(asyncio.create_task(run_strokes(bridge, strokes_due, then=transcribe_due)))
+    if transcriber is not None:
+        tasks.append(asyncio.create_task(run_transcribe(bridge, transcribe_due)))
     if listener:
         log.info("poller started", extra={"mode": "notifications", "poll_every_s": settings.poll_fallback_s})
     else:
@@ -111,6 +117,7 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
                 })
                 index_due.set()
                 strokes_due.set()
+                transcribe_due.set()
                 if time.time() - last_prune > 86400:
                     log.info("old events pruned", extra={"count": bridge.prune()})
                     last_prune = time.time()
@@ -132,15 +139,16 @@ async def run_index(bridge: InkBridge, due: asyncio.Event) -> None:
         try:
             while await bridge.text_index.step():
                 count += 1
-                await asyncio.sleep(INDEX_PAUSE_S)
+                await asyncio.sleep(STEP_PAUSE_S)
         except Exception:
             log.exception("text indexing stopped until the next poll")
         if count:
             log.info("text indexed", extra={"documents": count})
 
 
-async def run_strokes(bridge: InkBridge, due: asyncio.Event) -> None:
-    """Import the strokes of documents that have none recorded, a document at a time, after each poll."""
+async def run_strokes(bridge: InkBridge, due: asyncio.Event, then: asyncio.Event | None = None) -> None:
+    """Import the strokes of documents that have none recorded, a document at a time, after each poll.
+    `then`, if given, is set after each import, so what was imported can be transcribed at once."""
     while True:
         await due.wait()
         due.clear()
@@ -148,11 +156,30 @@ async def run_strokes(bridge: InkBridge, due: asyncio.Event) -> None:
         try:
             while await bridge.strokes.step():
                 count += 1
-                await asyncio.sleep(INDEX_PAUSE_S)
+                if then is not None:
+                    then.set()
+                await asyncio.sleep(STEP_PAUSE_S)
         except Exception:
             log.exception("stroke import stopped until the next poll")
         if count:
             log.info("strokes imported", extra={"documents": count})
+
+
+async def run_transcribe(bridge: InkBridge, due: asyncio.Event) -> None:
+    """Transcribe the pages whose ink has no transcript yet, a page at a time, after each poll and
+    stroke import. Runs only when the bridge has a transcriber (TRANSCRIBER)."""
+    while True:
+        await due.wait()
+        due.clear()
+        count = 0
+        try:
+            while await bridge.transcriber.step():
+                count += 1
+                await asyncio.sleep(STEP_PAUSE_S)
+        except Exception:
+            log.exception("transcription stopped until the next poll")
+        if count:
+            log.info("pages transcribed", extra={"pages": count})
 
 
 async def run_forever() -> None:
