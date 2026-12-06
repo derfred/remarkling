@@ -285,18 +285,22 @@ class Store(ABC):
     # The pen items of pages as they were first seen, each with the time of that observation. Kept
     # for good: `prune` leaves them alone.
 
+    _STROKE_COLUMNS = ("item_id", "author", "counter", "kind", "tool", "color", "rgba", "thickness",
+                       "anchor", "hidden", "x0", "y0", "x1", "y1", "n_points", "points", "text")
+
     def strokes_record(self, rm_uuid: str, page_id: str, ink: str, origin: str, at: float,
                        added: Sequence[dict[str, Any]], removed: Iterable[str], back: Iterable[str]) -> None:
-        """One page as of its strokes file `ink` ("" for none), in one transaction: the strokes
-        `added` (dicts with item_id, author, counter, kind, data JSON), those seen gone `removed`,
-        and those `back` (an undone erase, cleared). An added stroke already known keeps its first
-        `at`: the first sighting wins."""
+        """One page as of its strokes file `ink` ("" for none), in one transaction: the items
+        `added` (dicts of the columns in _STROKE_COLUMNS), those seen gone `removed`, and those
+        `back` (an undone erase, cleared). An added item already known keeps its first `at`: the
+        first sighting wins."""
         def op(execute) -> None:
             for r in added:
-                execute("INSERT INTO strokes (rm_uuid, page_id, item_id, author, counter, kind, ink, origin, at, data) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (rm_uuid, page_id, item_id) DO NOTHING",
-                        (rm_uuid, page_id, r["item_id"], r["author"], r["counter"], r["kind"], ink, origin, at,
-                         r["data"]))
+                columns = ", ".join(("rm_uuid", "page_id", "ink", "origin", "at", *self._STROKE_COLUMNS))
+                marks = ", ".join("?" for _ in range(len(self._STROKE_COLUMNS) + 5))
+                execute(f"INSERT INTO strokes ({columns}) VALUES ({marks}) "
+                        "ON CONFLICT (rm_uuid, page_id, item_id) DO NOTHING",
+                        (rm_uuid, page_id, ink, origin, at, *[r[c] for c in self._STROKE_COLUMNS]))
             for item_id in removed:
                 execute("UPDATE strokes SET removed_at = ? WHERE rm_uuid = ? AND page_id = ? AND item_id = ? "
                         "AND removed_at IS NULL", (at, rm_uuid, page_id, item_id))
@@ -333,9 +337,9 @@ class Store(ABC):
 
     def strokes_get(self, rm_uuid: str, page_id: str | None = None, since: float | None = None, *,
                     removed: bool = False, limit: int = 2000) -> list[dict[str, Any]]:
-        """A document's stored strokes, by first-seen time then write order (counter, author). `since`
-        leaves out those first seen before that time; with `removed`, the ones seen gone come too.
-        `data` comes back parsed."""
+        """A document's stored pen items, by first-seen time then write order (counter, author).
+        `since` leaves out those first seen before that time; with `removed`, the ones seen gone come
+        too. `points` comes back as bytes, `hidden` as a bool."""
         where, params = ["rm_uuid = ?"], [rm_uuid]
         if page_id is not None:
             where.append("page_id = ?")
@@ -347,7 +351,7 @@ class Store(ABC):
             where.append("removed_at IS NULL")
         rows = self._fetch(f"SELECT * FROM strokes WHERE {' AND '.join(where)} "
                            "ORDER BY at, counter, author LIMIT ?", [*params, limit])
-        return [{**r, "data": json.loads(r["data"])} for r in rows]
+        return [{**r, "points": bytes(r["points"]), "hidden": bool(r["hidden"])} for r in rows]
 
     # --- transcripts --------------------------------------------------------------------------
 

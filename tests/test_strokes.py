@@ -1,10 +1,33 @@
-"""The stored strokes: the importer of ink that was on the tablet before strokes were kept."""
+"""The stored strokes: the binary records, and the importer of ink that was on the tablet before."""
 
 import pytest
+from rmscene import scene_items as si
 
+from inkbridge.document.scene import ink_records, unpack_points, unpack_rects
 from inkbridge.tablet import changes as changes_module
 from inkbridge.tablet import strokes as strokes_module
-from rmfixtures import line, notebook, rm_page
+from rmfixtures import line, notebook, page_text, rm_page, text_char
+
+
+def test_ink_records_binary_round_trip():
+    hidden = line([(5, 5), (6, 6)])
+    anchored = line([(1, 2), (3, 4)])
+    eraser = line([(0, 0), (1, 1)], tool=si.Pen.ERASER)
+    text = page_text([(si.ParagraphStyle.PLAIN, "hello")])
+    data = rm_page([line([(0, 0), (10, 5)]), eraser, line([(0, 10), (10, 15)])],
+                   highlights=[("hey", (1, 2, 30, 4))], text=text, hidden=[hidden],
+                   anchored=[(text_char(2), 100.0, [anchored])])
+    found = ink_records(data)
+    # in write order (counter, author), the eraser left out; the hidden and anchored lines included
+    assert [r.id for r in found] == ["1:100", "1:102", "1:500", "2:1003", "2:1004"]
+    assert [r.kind for r in found] == ["stroke", "stroke", "highlight", "stroke", "stroke"]
+    assert sum(r.hidden for r in found) == 1 and [r for r in found if r.hidden][0].id == "2:1003"
+    [a] = [r for r in found if r.anchor]
+    assert a.anchor == "1:18" and a.bbox == (101, 2, 103, 4)  # moved by its group's origin
+    assert unpack_points(found[0].payload) == [(0, 0, 0, 0, 8, 100), (10, 5, 0, 0, 8, 100)]
+    assert found[0].n_points == 2 and found[0].bbox == (0, 0, 10, 5)
+    assert found[2].text == "hey" and unpack_rects(found[2].payload) == [(1, 2, 30, 4)]
+    assert found[2].n_points == 1 and found[2].tool == 0
 
 
 def strokes(n):

@@ -19,6 +19,7 @@ from ..errors import BadRequest, NotFound
 from ..tablet.library import Library, Node, iso
 from ..document.renderer import PageNotFound, Renderer
 from ..document.rmdoc import RmDoc
+from ..document.scene import COLORS, COLOR_NAMES, unpack_points, unpack_rects
 from ..store import Store
 from .textindex import mark_texts, print_file, print_texts
 
@@ -337,11 +338,12 @@ class Reader:
 
     def strokes(self, node: Node, since: float | None = None, page: int | str | None = None, *,
                 removed: bool = False, limit: int = 2000) -> dict[str, Any]:
-        """The strokes stored for a document, by first-seen time then write order, each with `at`,
-        when the bridge first saw it, and `origin` (sync | import). A .rm file carries the order of
-        the strokes but not their time, so `at` is the sync observation they arrived in: everything
-        first seen in one sync shares it. `since` is a time (epoch or ISO) to start from; with
-        `removed`, strokes seen gone (erased, undone) come too, with `removed_at`."""
+        """The pen items stored for a document, by first-seen time then write order, each decoded to
+        JSON. `at` is when the bridge first saw the item and `origin` how (sync | import): a .rm file
+        carries the order of the items (their counter) but not their time, so `at` is the sync
+        observation they arrived in — everything first seen in one sync shares it. `since` is a time
+        (epoch or ISO) to start from; with `removed`, items seen gone (erased, undone) come too, with
+        `removed_at`."""
         if node.folder:
             raise BadRequest(f"{node.path} is a folder")
         page_id = node.page_id(page) if page is not None else None
@@ -349,13 +351,7 @@ class Reader:
         numbers = {pid: i for i, (pid, _) in enumerate(node.content.pages, start=1)}
         return {
             "uuid": node.uuid, "name": node.title, "since": iso(since), "removed": removed, "count": len(rows),
-            "strokes": [
-                {"page": numbers.get(r["page_id"]), "page_id": r["page_id"], "id": r["item_id"],
-                 "kind": r["kind"], "origin": r["origin"], "at": iso(r["at"]), "ink": r["ink"],
-                 **({"removed_at": iso(r["removed_at"])} if r["removed_at"] is not None else {}),
-                 **r["data"]}
-                for r in rows
-            ],
+            "strokes": [_stroke_json(numbers.get(r["page_id"]), r) for r in rows],
         }
 
     async def png(self, node: Node, page: int | str, *, width: int | None = None, top: float | None = None,
@@ -379,6 +375,31 @@ class Reader:
             images.append(await self.png(node, page, top=rect[1] - REGION_MARGIN, bottom=rect[3] + REGION_MARGIN,
                                          since=found["since"]))
         return which, images, len(regions)
+
+
+def _stroke_json(page: int | None, r: dict[str, Any]) -> dict[str, Any]:
+    """A stored pen item as JSON for the API: the binary payload decoded, the pen as names."""
+    out: dict[str, Any] = {
+        "page": page, "page_id": r["page_id"], "id": r["item_id"], "kind": r["kind"],
+        "origin": r["origin"], "at": iso(r["at"]), "ink": r["ink"],
+        "tool": r["tool"], "color": COLOR_NAMES.get(r["color"], "black"),
+        "thickness": r["thickness"], "hidden": r["hidden"],
+        "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "n_points": r["n_points"],
+        **({"removed_at": iso(r["removed_at"])} if r["removed_at"] is not None else {}),
+        **({"anchor": r["anchor"]} if r["anchor"] else {}),
+    }
+    if r["rgba"] is not None:
+        v = r["rgba"]
+        out["rgba"] = [(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255]
+    else:
+        out["rgb"] = [round(c, 3) for c in COLORS.get(r["color"], (0, 0, 0))]
+    if r["kind"] == "stroke":
+        # [x, y, pressure, speed, width, direction], as the reader's "strokes" detail gives them
+        out["points"] = [[x, y, pr, sp, w, d] for x, y, sp, d, w, pr in unpack_points(r["points"])]
+    else:
+        out["text"] = r["text"]
+        out["rects"] = [list(rect) for rect in unpack_rects(r["points"])]
+    return out
 
 
 def page_ink(renderer: Renderer, number: int, old: set[str], areas: list[dict], detail: str) -> dict[str, Any]:

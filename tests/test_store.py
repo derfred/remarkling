@@ -8,6 +8,7 @@ import pytest
 
 from conftest import empty_postgres
 from inkbridge.config import Settings
+from inkbridge.document.scene import pack_points, pack_rects, unpack_points, unpack_rects
 from inkbridge.store import Doc, PostgresStore, SQLiteStore, open_store, schema, sqlite_path
 from inkbridge.store.schema import MIGRATIONS
 
@@ -110,13 +111,21 @@ def test_own_writes_and_ink(store):
     assert store.page_items_get("h") and store.page_items_get("old") is None  # a kept version still names h
 
 
-def stroke(c, kind="stroke", data="{}"):
-    return {"item_id": f"1:{c}", "author": 1, "counter": c, "kind": kind, "data": data}
+def stroke(c, kind="stroke", **over):
+    r = {"item_id": f"1:{c}", "author": 1, "counter": c, "kind": kind, "tool": 17, "color": 0,
+         "rgba": None, "thickness": 1.0, "anchor": None, "hidden": 0,
+         "x0": 0.0, "y0": 0.0, "x1": 10.0, "y1": 5.0, "n_points": 2,
+         "points": pack_points([(0, 0, 0, 0, 8, 100), (10, 5, 0, 0, 8, 100)]), "text": None}
+    return {**r, **over}
+
+
+def highlight(c, text="hi", **over):
+    return stroke(c, "highlight", tool=0, color=3, n_points=1, points=pack_rects([(1, 2, 30, 4)]),
+                  text=text, **over)
 
 
 def test_strokes(store):
-    store.strokes_record("u", "p1", "h1", "sync", 10.0,
-                         [stroke(100, data='{"points": [[0, 0]]}'), stroke(500, "highlight", '{"text": "hi"}')], [], [])
+    store.strokes_record("u", "p1", "h1", "sync", 10.0, [stroke(100), highlight(500)], [], [])
     store.strokes_record("u", "p1", "h1", "sync", 99.0, [stroke(100)], [], [])  # first sighting wins
     store.strokes_record("u", "p2", "h2", "import", 20.0, [stroke(100)], [], [])
     got = store.strokes_get("u")
@@ -124,7 +133,9 @@ def test_strokes(store):
             for r in got] == [("p1", "1:100", "stroke", 1, 100, "sync", "h1", 10.0),
                               ("p1", "1:500", "highlight", 1, 500, "sync", "h1", 10.0),
                               ("p2", "1:100", "stroke", 1, 100, "import", "h2", 20.0)]
-    assert got[0]["data"] == {"points": [[0, 0]]} and got[0]["removed_at"] is None
+    assert unpack_points(got[0]["points"]) == [(0, 0, 0, 0, 8, 100), (10, 5, 0, 0, 8, 100)]
+    assert got[0]["removed_at"] is None and got[0]["hidden"] is False
+    assert got[1]["text"] == "hi" and unpack_rects(got[1]["points"]) == [(1, 2, 30, 4)]
     assert [r["item_id"] for r in store.strokes_get("u", page_id="p2")] == ["1:100"]
     assert [(r["page_id"], r["item_id"]) for r in store.strokes_get("u", since=15.0)] == [("p2", "1:100")]
     assert len(store.strokes_get("u", since=10.0, limit=2)) == 2

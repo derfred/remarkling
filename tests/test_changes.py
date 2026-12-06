@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from inkbridge.document.scene import unpack_points, unpack_rects
 from inkbridge.tablet import changes as changes_module
 from inkbridge.tablet import ink
 from inkbridge.tablet import strokes as strokes_module
@@ -90,8 +91,10 @@ async def test_new_strokes_are_stored_with_the_time_first_seen(bridge, tablet, c
         ("1:102", "stroke", "sync"), ("1:500", "highlight", "sync")]
     assert all(r["at"] == clock.t and r["page_id"] == page for r in rows)  # the import started with this observation
     assert rows[2]["counter"] == 102 and rows[2]["ink"] == node.ink[page]
-    assert rows[2]["data"]["points"] == [[0, 20, 100, 0, 8, 0], [10, 20, 100, 0, 8, 0]]
-    assert rows[2]["data"]["tool"] == 17 and rows[3]["data"]["text"] == "hey"  # FINELINER_2
+    assert unpack_points(rows[2]["points"]) == [(0, 20, 0, 0, 8, 100), (10, 20, 0, 0, 8, 100)]
+    assert rows[2]["tool"] == 17 and rows[2]["hidden"] is False  # FINELINER_2
+    assert rows[3]["kind"] == "highlight" and rows[3]["text"] == "hey"
+    assert unpack_rects(rows[3]["points"]) == [(1, 2, 30, 4)]
 
     clock.t += 5
     await tablet.ink(u, rm_page([line([(0, 0), (10, 0)]), line([(0, 10), (10, 10)])],

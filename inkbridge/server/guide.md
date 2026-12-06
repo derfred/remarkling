@@ -32,14 +32,15 @@ Positions and "last opened" are as of the tablet's last sync.
 To read handwriting, fetch each region's image (`top`/`bottom` from its `rect`, with some margin) and look at
 it. Keep `version` from the response: it is the `since` for next time. Rects are in points on the page image.
 
-`/strokes` is the feed's own record: the tablet's .rm files carry the order of a page's strokes (the item ID's
-counter counts up as it writes) but not their time, so the poller stores every stroke it first sees, stamped
-with `at`, the observation the sync arrived in — strokes first seen in one sync share that time, in write order.
-`origin` says how it was learned: `sync` (the change feed) or `import` (ink already on the tablet, dated to when
-the import started). Each stroke comes with its pen data: `points` ([x, y, pressure, speed, width, direction] in
-.rm units), `tool`, `color`, `thickness`; highlights come as `text`/`rects`. `since` is a time (ISO or epoch
-seconds) to start from, `page` a number or page ID. An erased or undone stroke stays stored, marked with
-`removed_at`; it is left out unless `removed=true`. Strokes are kept, not pruned.
+`/strokes` is the feed's own record: the tablet's .rm files carry the order of a page's pen items (the item ID's
+counter counts up as it writes) but not their time, so the poller stores every item it first sees, stamped
+with `at`, the observation the sync arrived in — items first seen in one sync share that time, in write order.
+Stored binary (the tablet's own point layout); answered here as JSON. `origin` says how it was learned: `sync`
+(the change feed) or `import` (ink already on the tablet, dated to when the import started). Each item comes
+with its pen data — `points` ([x, y, pressure, speed, width, direction] per sample, in .rm units), `tool`,
+`color`, `thickness`, `bbox`, `hidden` — and highlights as `text`/`rects`. `since` is a time (ISO or epoch
+seconds) to start from, `page` a number or page ID. An erased or undone item stays stored, marked with
+`removed_at`; it is left out unless `removed=true`. Items are kept, not pruned.
 
 ## Follow
 

@@ -10,6 +10,7 @@ v6 pages the tablet has already removed what they erased from the strokes undern
 from __future__ import annotations
 
 import io
+import struct
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -169,42 +170,112 @@ def parse_page(rm_bytes: bytes, pdf_page: int = 0) -> PageInk:
     return ink
 
 
-def ink_records(rm_bytes: bytes) -> list[dict[str, Any]]:
-    """A page's visible pen items as storable records, in page order: {id, author, counter, kind
-    ("stroke" | "highlight"), data}. The item's ID is "<author>:<counter>"; the tablet counts
-    counters up as it writes, so (counter, author) is the order the strokes were written in. Points
-    are in .rm units, group offsets applied, as [x, y, pressure, speed, width, direction] like the
-    reader's "strokes" detail.
+# A stroke's points as stored: the tablet's own (v2) layout, so nothing is lost: x, y (float32),
+# speed, width (uint16, x 4 as in rmscene), direction, pressure (uint8), little-endian. Pages from
+# old firmware (v1 points) are rounded to it. A highlight's rectangles use the same idea: 4 floats.
+POINT = struct.Struct("<2f2H2B")
+RECT = struct.Struct("<4f")
 
-    A .rm file carries the order of the strokes but not their time; the caller adds when each was
-    first seen. Hidden layers and erasers are left out, as in `parse_page`.
+
+@dataclass
+class InkRecord:
+    """A pen item as it is kept in the store: everything the page says about it, untransformed but
+    for its group's x offset (as in `parse_page`)."""
+
+    id: str  # "<author>:<counter>"
+    author: int
+    counter: int  # the tablet counts items up as they are made: the order of writing
+    kind: str  # "stroke" | "highlight"
+    tool: int  # rmscene Pen; 0 for a highlight
+    color: int  # rmscene PenColor
+    rgba: int | None  # 0xRRGGBBAA, for colours the palette lacks
+    thickness: float
+    anchor: str | None  # ID of the text character its group hangs from
+    hidden: bool  # on a hidden layer
+    bbox: tuple[float, float, float, float]  # x0, y0, x1, y1, .rm units
+    payload: bytes  # a POINT per sample for a stroke, a RECT per rectangle for a highlight
+    text: str | None = None  # the highlighted text
+
+    @property
+    def n_points(self) -> int:
+        """POINT records for a stroke, RECT records for a highlight."""
+        return len(self.payload) // (POINT.size if self.kind == "stroke" else RECT.size)
+
+    @property
+    def order(self) -> tuple[int, int]:
+        return (self.counter, self.author)
+
+
+def pack_points(points: list[tuple[float, float, float, float, float, float]]) -> bytes:
+    """(x, y, speed, direction, width, pressure) per point, as in rmscene's Point, to POINT records."""
+    def u(v: float, top: int) -> int:
+        return min(max(int(round(v)), 0), top)
+
+    return b"".join(POINT.pack(x, y, u(sp, 0xFFFF), u(w, 0xFFFF), u(d, 0xFF), u(pr, 0xFF))
+                    for x, y, sp, d, w, pr in points)
+
+
+def unpack_points(data: bytes) -> list[tuple[float, float, float, float, float, float]]:
+    """POINT records back to (x, y, speed, direction, width, pressure)."""
+    return [(x, y, sp, d, w, pr) for x, y, sp, w, d, pr in POINT.iter_unpack(data)]
+
+
+def pack_rects(rects: list[tuple[float, float, float, float]]) -> bytes:
+    """(x, y, w, h) per rectangle to RECT records."""
+    return b"".join(RECT.pack(*r) for r in rects)
+
+
+def unpack_rects(data: bytes) -> list[tuple[float, float, float, float]]:
+    return list(RECT.iter_unpack(data))
+
+
+def _rgba(item) -> int | None:
+    if item.color_rgba:
+        r, g, b, a = item.color_rgba
+        return (r << 24) | (g << 16) | (b << 8) | a
+    return None
+
+
+def ink_records(rm_bytes: bytes) -> list[InkRecord]:
+    """Every pen item of a page — strokes and text highlights, hidden layers included, eraser
+    strokes not — as store records, in the order they were written.
+
+    A .rm file carries the order of the items but not their time; the caller adds when each was
+    first seen. Coordinates are in .rm units, group x offsets applied.
     """
-    out: list[dict[str, Any]] = []
-    for item, item_id, dx, anchor in _walk(read_tree(io.BytesIO(rm_bytes)).root):
-        author, counter = (int(part) for part in item_id.split(":"))
-        if isinstance(item, si.Line):
-            if item.tool in ERASERS or not item.points:
-                continue
-            out.append({
-                "id": item_id, "author": author, "counter": counter, "kind": "stroke",
-                "data": {
-                    "tool": int(item.tool), "thickness": item.thickness_scale or 1.0,
-                    "color": COLOR_NAMES.get(item.color, "black"), "rgb": list(_rgb(item.color_rgba, item.color)),
-                    "highlighter": si.Pen.is_highlighter(item.tool),
-                    **({"anchor": _id(anchor)} if anchor is not None else {}),
-                    "points": [[p.x + dx, p.y, p.pressure, p.speed, p.width, p.direction] for p in item.points],
-                },
-            })
-        elif isinstance(item, si.GlyphRange):
-            out.append({
-                "id": item_id, "author": author, "counter": counter, "kind": "highlight",
-                "data": {
-                    "text": item.text or "", "color": COLOR_NAMES.get(item.color, "yellow"),
-                    "rgb": list(_rgb(getattr(item, "color_rgba", None), item.color
-                                     if item.color != si.PenColor.HIGHLIGHT else si.PenColor.YELLOW)),
-                    "rects": [[r.x + dx, r.y, r.w, r.h] for r in item.rectangles],
-                },
-            })
+    out: list[InkRecord] = []
+
+    def walk(group: si.Group, dx: float, anchor: CrdtId | None, hidden: bool) -> None:
+        dx += group.anchor_origin_x.value if group.anchor_origin_x is not None else 0.0
+        if group.anchor_id is not None and group.anchor_id.value not in SPECIAL_ANCHORS:
+            anchor = group.anchor_id.value
+        hidden = hidden or not _visible(group)
+        for item_id, item in group.children.items():
+            if isinstance(item, si.Group):
+                walk(item, dx, anchor, hidden)
+            elif isinstance(item, si.Line) and item.tool not in ERASERS and item.points:
+                pts = [(p.x + dx, p.y, p.speed, p.direction, p.width, p.pressure) for p in item.points]
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                out.append(InkRecord(
+                    id=_id(item_id), author=item_id.part1, counter=item_id.part2, kind="stroke",
+                    tool=int(item.tool), color=int(item.color), rgba=_rgba(item),
+                    thickness=item.thickness_scale or 1.0,
+                    anchor=_id(anchor) if anchor is not None else None, hidden=hidden,
+                    bbox=(min(xs), min(ys), max(xs), max(ys)), payload=pack_points(pts)))
+            elif isinstance(item, si.GlyphRange):
+                rects = [(r.x + dx, r.y, r.w, r.h) for r in item.rectangles]
+                xs = [r[0] for r in rects] + [r[0] + r[2] for r in rects]
+                ys = [r[1] for r in rects] + [r[1] + r[3] for r in rects]
+                color = item.color if item.color != si.PenColor.HIGHLIGHT else si.PenColor.YELLOW
+                out.append(InkRecord(
+                    id=_id(item_id), author=item_id.part1, counter=item_id.part2, kind="highlight",
+                    tool=0, color=int(color), rgba=_rgba(item), thickness=1.0,
+                    anchor=_id(anchor) if anchor is not None else None, hidden=hidden,
+                    bbox=(min(xs), min(ys), max(xs), max(ys)), payload=pack_rects(rects),
+                    text=item.text or ""))
+
+    walk(read_tree(io.BytesIO(rm_bytes)).root, 0.0, None, False)
+    out.sort(key=lambda r: r.order)
     return out
 
 

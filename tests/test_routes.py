@@ -144,7 +144,8 @@ async def test_stored_strokes_over_http(client, tablet):
     assert (stroke["page"], stroke["page_id"], stroke["id"], stroke["kind"], stroke["origin"]) == \
         (1, page, "1:100", "stroke", "sync")
     assert stroke["at"].endswith("Z") and stroke["ink"] and "removed_at" not in stroke
-    assert stroke["points"] == [[0, 0, 100, 0, 8, 0], [10, 5, 100, 0, 8, 0]]
+    assert stroke["hidden"] is False and stroke["color"] == "black" and stroke["bbox"] == [0, 0, 10, 5]
+    assert stroke["points"] == [[0, 0, 100, 0, 8, 0], [10, 5, 100, 0, 8, 0]]  # decoded from the binary payload
     assert (highlight["kind"], highlight["id"], highlight["text"], highlight["rects"]) == \
         ("highlight", "1:500", "hey", [[1, 2, 30, 4]])
     assert (await client.get(f"/api/docs/{u}/strokes", params={"since": stroke["at"]})).json()["count"] == 2

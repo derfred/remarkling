@@ -28,7 +28,7 @@ class PostgresStore(Store):
             self._conn.execute("SELECT pg_advisory_xact_lock(hashtext('inkbridge.schema'))")
             for stmt in statements(SCHEMA.format(float="DOUBLE PRECISION")):
                 self._conn.execute(stmt)
-            migrate(self._conn.execute, "DOUBLE PRECISION")
+            migrate(self._conn.execute, "DOUBLE PRECISION", blob_type="BYTEA")
 
     def _connect(self):
         return self._psycopg.connect(self._url, autocommit=True, row_factory=self._row_factory,

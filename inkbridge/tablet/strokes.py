@@ -15,10 +15,9 @@ earlier ink first, so the new strokes are still told apart from the old.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
-from typing import Any, Awaitable, Callable
+from typing import Awaitable, Callable
 
 from . import ink
 from .cloud import CloudError, CloudTransport
@@ -114,12 +113,11 @@ class Strokes:
         seen gone, and those back (an undone erase)."""
         found = await asyncio.to_thread(ink.records, await fetch(page, h)) if h else []
         known = self.store.stroke_states(uuid, page)
-        present = {r["id"] for r in found}
-        added = [r for r in found if r["id"] not in known]
+        present = {r.id for r in found}
+        added = [r for r in found if r.id not in known]
         removed = [s for s, gone in known.items() if gone is None and s not in present]
         back = [s for s, gone in known.items() if gone is not None and s in present]
-        rows = [{"item_id": r["id"], "author": r["author"], "counter": r["counter"], "kind": r["kind"],
-                 "data": json.dumps(r["data"])} for r in added]
+        rows = [ink.row(r) for r in added]
         self.store.strokes_record(uuid, page, h or "", origin, at, rows, removed, back)
         if rows or removed or back:
             log.info("strokes recorded", extra={"rm_uuid": uuid, "page_id": page, "origin": origin,
