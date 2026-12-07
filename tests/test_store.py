@@ -177,6 +177,22 @@ def test_transcripts_and_info(store):
     assert store.infos()["u"]["replaces"] == "v"
 
 
+def test_transcript_inks(store, monkeypatch):
+    ticks = iter(range(1, 100))
+    monkeypatch.setattr("inkbridge.store.base.now", lambda: next(ticks))
+    store.transcript_put("u", "p1", "text", "h1", "one", author="a")
+    store.transcript_put("u", "p1", "text", "h2", "two", author="a")
+    store.transcript_put("u", "p1", "todo", "h1", "x")
+    store.transcript_put("u", "p2", "text", "h3", "y")
+    inks = store.transcript_inks(("text", "todo"))
+    # the newest row per (doc, page, kind): h2 was written after h1
+    assert {k: v[0] for k, v in inks.items()} == {("u", "p1", "text"): "h2", ("u", "p1", "todo"): "h1",
+                                                   ("u", "p2", "text"): "h3"}
+    assert all(v[1] > 0 for v in inks.values())
+    assert store.transcript_inks(()) == {}
+    assert store.transcript_inks(("nope",)) == {}
+
+
 def test_text_index(store):
     store.text_put("u", "print", "h1", [("print", "0", "The Blast radius\x00 is 50% small"), ("print", "1", "  ")])
     store.text_put("u", "marks", "{}", [("typed", "p1", "typed note"), ("highlight", "p1", "a_b")])

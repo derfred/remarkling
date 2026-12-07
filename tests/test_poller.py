@@ -129,6 +129,24 @@ async def test_safety_poll_while_connected():
         await stop(task)
 
 
+async def test_the_transcriber_runs_after_each_poll(monkeypatch):
+    monkeypatch.setattr(poller, "STEP_PAUSE_S", 0.01)
+    bridge = CountingBridge(transport=SimpleNamespace(notifications_enabled=False))
+    calls = 0
+
+    async def step():
+        nonlocal calls
+        calls += 1
+        return calls % 2 == 1  # one page per poll, then nothing due
+
+    bridge.transcriber = SimpleNamespace(step=step)
+    task = asyncio.create_task(poller.run(bridge, settings(interval=0.05), debounce_s=0))
+    try:
+        await wait_until(lambda: calls >= 3)  # at least two polls' worth of pages
+    finally:
+        await stop(task)
+
+
 async def test_ready_once_the_database_is_open(monkeypatch, tmp_path):
     ready = tmp_path / "ready"
     ready.touch()  # left by a run before

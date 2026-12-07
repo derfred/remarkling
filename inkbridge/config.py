@@ -53,6 +53,22 @@ class Settings:
     # The poller indexes the text of the whole library ("off" stops it); larger PDFs are left out.
     text_index: bool = field(default_factory=lambda: _env("TEXT_INDEX", "on").lower() not in ("off", "0", "false", "no"))
     text_index_max_mb: float = field(default_factory=lambda: float(_env("TEXT_INDEX_MAX_MB", "80")))
+    # A recognizer addon that transcribes ink in the poller: "module:attr" naming a
+    # reading.recognizer.Recognizer in a package the deployment installs. Empty: none, and no
+    # transcripts are produced (agents' own, via the API, still are).
+    transcriber: str = field(default_factory=lambda: _env("TRANSCRIBER"))
+    # The default recognizer instead: an external HTTP service (reading/http_recognizer.py has the
+    # wire contract). Mutually exclusive with TRANSCRIBER; both set: logged error, transcription off.
+    transcriber_url: str = field(default_factory=lambda: _env("TRANSCRIBER_URL").rstrip("/"))
+    # Its Bearer token (sent only to its own origin), the total time one page's read may take — the
+    # POST plus any polling/awaiting of a pending answer — the transcripts' author, and the
+    # comma-separated kinds it writes (default "text").
+    transcriber_token: str = field(default_factory=lambda: _env("TRANSCRIBER_TOKEN"))
+    transcriber_timeout_s: float = field(default_factory=lambda: float(_env("TRANSCRIBER_TIMEOUT_S", "300")))
+    transcriber_name: str = field(default_factory=lambda: _env("TRANSCRIBER_NAME", "http"))
+    transcriber_kinds: tuple[str, ...] = field(
+        default_factory=lambda: tuple(k.strip() for k in _env("TRANSCRIBER_KINDS", "text").split(",") if k.strip())
+    )
 
     @property
     def db_path(self) -> Path:
