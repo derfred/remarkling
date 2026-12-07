@@ -71,6 +71,11 @@ async def test_round_trip_through_tools(bridge, tablet, rendered):
     assert all(s["at"].endswith("Z") and s["origin"] == "sync" and s["points"] for s in stored_strokes["strokes"])
     assert (await call("read", doc=pushed["doc_id"], what="strokes", since="2999-01-01T00:00:00Z"))[0]["count"] == 0
 
+    await tablet.ink(pushed["uuid"], rm_page([line([(-200, 440), (100, 450)])]))  # 1:101 erased
+    await bridge.feed.observe()
+    erased, _ = await call("read", doc=pushed["doc_id"], what="strokes")  # MCP delivers only the ones still there
+    assert [s["id"] for s in erased["strokes"]] == ["1:100"]
+
     v2, _ = await call("push", markdown="# Spec 2", replaces=pushed["doc_id"])
     assert (await call("read", doc=v2["doc_id"]))[0]["replaces"]["doc_id"] == pushed["doc_id"]
     moved, _ = await call("update", doc=pushed["doc_id"], folder="/Done", tags=["Read"])
