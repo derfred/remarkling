@@ -1,10 +1,10 @@
 """Transcribing ink in the background: a pluggable recognizer reads pages, its readings are kept as
 transcripts.
 
-The bridge ships no recognizer: `Settings.transcriber` ("TRANSCRIBER=module:attr") names one in the
-deployment's own package, and without it nothing is transcribed (see load_recognizer). The poller
-runs this after each poll and after each stroke import, one page at a time (`step`), like the text
-index and the stroke import.
+The bridge ships the default HTTP recognizer (TRANSCRIBER_URL, see http_recognizer) and a deployment
+can add its own: `Settings.transcriber` ("TRANSCRIBER=module:attr") names one in its own package (see
+load_recognizer); without either, nothing is transcribed. The poller runs this after each poll and
+after each stroke import, one page at a time (`step`), like the text index and the stroke import.
 
 A page is due when the feed's last sight of it (its current ink) is recorded in the store — the
 importer records pages first — and some kind the recognizer writes has no transcript at that ink.

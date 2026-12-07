@@ -57,6 +57,18 @@ class Settings:
     # reading.recognizer.Recognizer in a package the deployment installs. Empty: none, and no
     # transcripts are produced (agents' own, via the API, still are).
     transcriber: str = field(default_factory=lambda: _env("TRANSCRIBER"))
+    # The default recognizer instead: an external HTTP service (reading/http_recognizer.py has the
+    # wire contract). Mutually exclusive with TRANSCRIBER; both set: logged error, transcription off.
+    transcriber_url: str = field(default_factory=lambda: _env("TRANSCRIBER_URL").rstrip("/"))
+    # Its Bearer token (sent only to its own origin), the total time one page's read may take — the
+    # POST plus any polling/awaiting of a pending answer — the transcripts' author, and the
+    # comma-separated kinds it writes (default "text").
+    transcriber_token: str = field(default_factory=lambda: _env("TRANSCRIBER_TOKEN"))
+    transcriber_timeout_s: float = field(default_factory=lambda: float(_env("TRANSCRIBER_TIMEOUT_S", "300")))
+    transcriber_name: str = field(default_factory=lambda: _env("TRANSCRIBER_NAME", "http"))
+    transcriber_kinds: tuple[str, ...] = field(
+        default_factory=lambda: tuple(k.strip() for k in _env("TRANSCRIBER_KINDS", "text").split(",") if k.strip())
+    )
 
     @property
     def db_path(self) -> Path:

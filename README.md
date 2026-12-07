@@ -13,8 +13,9 @@ keep:   transcripts and context that agents store, for search and for the next a
 
 It holds no logic of its own about what ink means or what to do about it: no handwriting
 recognition, no filing. That is up to the agents using it — or, in a deployment that sets
-TRANSCRIBER, a recognizer addon of the deployment's own (see reading/recognizer.py), which the
-poller has transcribe pages into the same transcripts table as their ink changes.
+TRANSCRIBER_URL, an external HTTP reading service (see reading/http_recognizer.py), or TRANSCRIBER,
+a recognizer addon of the deployment's own (see reading/recognizer.py); the poller has either
+transcribe pages into the same transcripts table as their ink changes.
 
 Agents with a shell use the HTTP API; its instructions are [inkbridge/server/guide.md](inkbridge/server/guide.md),
 served at `/api/guide`. The MCP tools are a thin layer over the same methods, for agents without one.
@@ -60,8 +61,9 @@ inkbridge/
     search.py      # by name, tag, folder and text
     textindex.py   # full text of the library, kept up to date by the poller
     transcripts.py # what agents read, kept with the ink it was read from
-    recognizer.py  # the interface a recognizer addon implements (TRANSCRIBER=module:attr); no model in here
-    transcribe.py  # the poller-driven process: due pages read, readings stored as transcripts
+    recognizer.py  # the interface a recognizer implements, and the HTTP wire format; no model in here
+    http_recognizer.py  # the default recognizer: an external service over HTTP (TRANSCRIBER_URL)
+    transcribe.py  # the poller-driven process: due pages read, readings stored as transcripts (TRANSCRIBER=module:attr addon)
   bridge.py        # InkBridge: builds and holds the parts above; what every way in uses
   server/          # the ways in over HTTP
     app.py         # the app: routes.py, /upload, /healthz, /readyz, /api/cache, /ui + MCP at /mcp (no auth of its own)
@@ -71,7 +73,7 @@ inkbridge/
     explorer.py    # read-only view of the cache: rebuilds the library from cached blobs
     files.py       # download names and headers
   web/             # built cache explorer UI (from web/ at the repo root; not in git)
-  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index, imports strokes, transcribes ink (TRANSCRIBER)
+  poller.py        # records changes on cloud websocket notifications (timer fallback), feeds the text index, imports strokes, transcribes ink (TRANSCRIBER_URL / TRANSCRIBER)
   cli.py           # inkbridge push|register|serve|poller
   config.py, errors.py, logs.py
 web/               # cache explorer UI: Svelte 5 + Tailwind CSS 4, built by Vite into inkbridge/web

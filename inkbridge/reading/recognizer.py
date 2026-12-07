@@ -1,18 +1,22 @@
-"""The recognizer interface: what a deployment's addon implements to turn ink into transcripts.
+"""The recognizer interface: what turns ink into transcripts, and the wire format an HTTP one uses.
 
-The bridge ships no recognizer of its own. `Settings.transcriber` ("TRANSCRIBER=module:attr") names
-one in the deployment's own package (see transcribe.load_recognizer), and the poller then has it read
-pages whose ink is new. A recognizer may run a model in-process or call one elsewhere over HTTP: the
-interface does not care, and nothing here is about models.
+The bridge ships one recognizer, the default HTTP one (http_recognizer.HttpRecognizer, selected by
+TRANSCRIBER_URL), and a deployment can add its own with `Settings.transcriber`
+("TRANSCRIBER=module:attr", see transcribe.load_recognizer); the poller then has it read pages whose
+ink is new. A recognizer may run a model in-process or call one elsewhere over HTTP: the interface
+does not care, and nothing here is about models.
 
 A recognizer reads a whole page as of one ink version (`PageJob`) and answers with one `Reading` per
 transcript kind it writes. The bridge stores each reading keyed by that ink, so reading the same ink
 again overwrites, and older ink goes stale for readers (see transcripts.py).
+
+`job_to_dict`/`readings_from_json` are the wire helpers of the HTTP contract (protocol version
+PROTOCOL): what http_recognizer sends as the "job" part and reads back as "readings".
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 # One sample of a stroke: x, y, pressure, speed, width, direction (as the reader's "strokes" gives them).
@@ -86,3 +90,30 @@ class Recognizer(Protocol):
     kinds: tuple[str, ...]
 
     async def read(self, job: PageJob) -> list[Reading]: ...
+
+
+# The version of the job JSON an HTTP recognizer receives (see http_recognizer).
+PROTOCOL = 1
+
+
+def job_to_dict(job: PageJob) -> dict[str, Any]:
+    """A PageJob as the JSON of the "job" part of an HTTP recognizer's request: everything but the
+    image (sent as its own part), plus the protocol version."""
+    d = asdict(job)
+    d.pop("image", None)
+    d["protocol"] = PROTOCOL
+    return d
+
+
+def readings_from_json(body: Any) -> list[Reading]:
+    """The "readings" of an HTTP recognizer's answer: `{"readings": [{"kind", "text", "data"?}]}`.
+    Anything else is a protocol error (ValueError)."""
+    if not isinstance(body, dict) or not isinstance(body.get("readings"), list):
+        raise ValueError(f'not a {{"readings": [...]}} answer: {str(body)[:200]}')
+    out = []
+    for item in body["readings"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("kind"), str)
+                or not isinstance(item.get("text", ""), str)):
+            raise ValueError(f"not a reading: {str(item)[:200]}")
+        out.append(Reading(kind=item["kind"], text=item.get("text", ""), data=item.get("data")))
+    return out

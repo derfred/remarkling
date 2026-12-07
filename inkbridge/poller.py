@@ -1,6 +1,6 @@
 """Background loop: record what changed when the reMarkable cloud says something synced, keep
 the text index up to date, import the strokes that were on the tablet before they were kept, and
-transcribe ink with the deployment's recognizer (TRANSCRIBER), if it provides one.
+transcribe ink with the configured recognizer (TRANSCRIBER_URL or TRANSCRIBER), if there is one.
 
 The cloud's notifications websocket wakes the loop: every sync (the tablet's, or a root swap by any
 other client) sends one message. A slow timer (POLL_FALLBACK_S) covers lost messages. Without a
@@ -167,7 +167,7 @@ async def run_strokes(bridge: InkBridge, due: asyncio.Event, then: asyncio.Event
 
 async def run_transcribe(bridge: InkBridge, due: asyncio.Event) -> None:
     """Transcribe the pages whose ink has no transcript yet, a page at a time, after each poll and
-    stroke import. Runs only when the bridge has a transcriber (TRANSCRIBER)."""
+    stroke import. Runs only when the bridge has a transcriber (TRANSCRIBER_URL or TRANSCRIBER)."""
     while True:
         await due.wait()
         due.clear()

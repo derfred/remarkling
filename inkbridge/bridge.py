@@ -17,6 +17,8 @@ from .push.uploads import Uploads
 from .reading.reader import Reader
 from .reading.search import Searcher
 from .reading.textindex import TextIndex
+from .reading.http_recognizer import HttpRecognizer
+from .reading.recognizer import Recognizer
 from .reading.transcribe import Transcriber, load_recognizer
 from .reading.transcripts import Transcripts
 from .store import Store, now, open_store
@@ -91,20 +93,34 @@ class InkBridge:
 
     @cached_property
     def transcriber(self) -> Transcriber | None:
-        """The ink transcriber, if the deployment provides a recognizer (TRANSCRIBER); else None."""
-        if not self.settings.transcriber:
+        """The ink transcriber, if a recognizer is configured: TRANSCRIBER_URL (the default HTTP one,
+        http_recognizer.HttpRecognizer) or TRANSCRIBER (a "module:attr" addon); else None."""
+        s = self.settings
+        if s.transcriber_url and s.transcriber:
+            log.error("both TRANSCRIBER_URL and TRANSCRIBER are set; no ink will be transcribed")
             return None
         try:
-            recognizer = load_recognizer(self.settings.transcriber)
+            if s.transcriber_url:
+                recognizer: Recognizer = HttpRecognizer(
+                    s.transcriber_url, token=s.transcriber_token, name=s.transcriber_name,
+                    kinds=s.transcriber_kinds, timeout_s=s.transcriber_timeout_s,
+                )
+            elif s.transcriber:
+                recognizer = load_recognizer(s.transcriber)
+            else:
+                return None
         except Exception:
             log.error("could not load the transcriber; no ink will be transcribed",
-                      extra={"transcriber": self.settings.transcriber}, exc_info=True)
+                      extra={"transcriber": s.transcriber_url or s.transcriber}, exc_info=True)
             return None
         return Transcriber(self.library, self.reader, self.store, recognizer)
 
     async def aclose(self) -> None:
         if self._transport is not None:
             await self._transport.aclose()
+        transcriber = self.__dict__.get("transcriber")
+        if transcriber is not None and hasattr(transcriber.recognizer, "aclose"):
+            await transcriber.recognizer.aclose()
 
     async def info(self, ref: str) -> dict[str, Any]:
         try:
