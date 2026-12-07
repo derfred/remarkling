@@ -1,7 +1,7 @@
 """What the bridge remembers: pushed documents (doc ID -> reMarkable UUID, source), the change feed
-and the library state it is computed against, ink versions, agents' transcripts and notes on
-documents, the text index, upload grants, and a key-value cache the cloud client uses for
-immutable data (see `Store.cache_get_many`).
+and the library state it is computed against, ink versions, the strokes the feed has seen with their
+first-seen time, agents' transcripts and notes on documents, the text index, upload grants, and a
+key-value cache the cloud client uses for immutable data (see `Store.cache_get_many`).
 
 `Store` (base.py) has every query. Two backends run the same SQL:
 `SQLiteStore` (a file under DATA_DIR; the default, and what tests use) and `PostgresStore`

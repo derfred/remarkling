@@ -38,6 +38,7 @@ class CountingBridge:
         self.indexed = 0
         self.feed = SimpleNamespace(observe=self.observe)
         self.text_index = SimpleNamespace(step=self.step)
+        self.strokes = SimpleNamespace(step=self.no_step)
 
     async def observe(self):
         self.polls += 1
@@ -46,6 +47,9 @@ class CountingBridge:
     async def step(self):
         self.indexed += 1
         return self.indexed % 2 == 1
+
+    async def no_step(self):
+        return False
 
     def prune(self):
         return 0

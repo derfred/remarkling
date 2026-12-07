@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from ..document.scene import item_ids
+from ..document.scene import InkRecord, ink_records, item_ids
 from ..store import Store
 
 
@@ -35,3 +35,17 @@ def compare(old: dict[str, list[str]], new: dict[str, list[str]]) -> dict[str, A
     """Items added and removed between two versions of a page."""
     before, after = set(old["strokes"]) | set(old["highlights"]), set(new["strokes"]) | set(new["highlights"])
     return {"added": len(after - before), "removed": len(before - after)}
+
+
+def records(data: bytes) -> list[InkRecord]:
+    """The storable records of a strokes file's items (see scene.ink_records), in write order."""
+    return ink_records(data)
+
+
+def row(r: InkRecord) -> dict[str, Any]:
+    """The store columns of an ink record (see Store._STROKE_COLUMNS)."""
+    x0, y0, x1, y1 = r.bbox
+    return {"item_id": r.id, "author": r.author, "counter": r.counter, "kind": r.kind, "tool": r.tool,
+            "color": r.color, "rgba": r.rgba, "thickness": r.thickness, "anchor": r.anchor,
+            "hidden": int(r.hidden), "x0": x0, "y0": y0, "x1": x1, "y1": y1, "n_points": r.n_points,
+            "points": r.payload, "text": r.text}

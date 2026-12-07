@@ -128,3 +128,39 @@ async def test_previews_share_one_download_and_follow_changes(client, tablet):
     assert client.bridge.transport.blob_fetches == before
     await tablet.ink(u, rm_page([line([(0, 300), (300, 900)], width=30)]))
     assert (await client.get(f"/api/docs/{u}/pages/1.png?width=200")).content != first
+
+
+async def test_stored_strokes_over_http(client, tablet):
+    bridge = client.bridge
+    u = await tablet.upload(notebook([None]), "Notes")
+    await bridge.feed.observe()
+    page = await tablet.ink(u, rm_page([line([(0, 0), (10, 5)])], highlights=[("hey", (1, 2, 30, 4))]))
+    await bridge.feed.observe()
+    r = await client.get(f"/api/docs/{u}/strokes")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["uuid"] == u and body["name"] == "Notes" and body["count"] == 2 and body["removed"] is False
+    stroke, highlight = body["strokes"]  # in write order (the counter)
+    assert (stroke["page"], stroke["page_id"], stroke["id"], stroke["kind"], stroke["origin"]) == \
+        (1, page, "1:100", "stroke", "sync")
+    assert stroke["at"].endswith("Z") and stroke["ink"] and "removed_at" not in stroke
+    assert stroke["hidden"] is False and stroke["color"] == "black" and stroke["bbox"] == [0, 0, 10, 5]
+    assert stroke["points"] == [[0, 0, 100, 0, 8, 0], [10, 5, 100, 0, 8, 0]]  # decoded from the binary payload
+    assert (highlight["kind"], highlight["id"], highlight["text"], highlight["rects"]) == \
+        ("highlight", "1:500", "hey", [[1, 2, 30, 4]])
+    assert (await client.get(f"/api/docs/{u}/strokes", params={"since": stroke["at"]})).json()["count"] == 2
+    assert (await client.get(f"/api/docs/{u}/strokes", params={"since": "2999-01-01T00:00:00Z"})).json()["count"] == 0
+    assert (await client.get(f"/api/docs/{u}/strokes", params={"page": page})).json()["count"] == 2
+    assert (await client.get(f"/api/docs/{u}/strokes", params={"page": 2})).status_code == 404
+    # nothing new synced: nothing new stored
+    await bridge.feed.observe()
+    assert (await client.get(f"/api/docs/{u}/strokes")).json()["count"] == 2
+
+    # an erased stroke stays stored, marked gone, and comes with removed=true
+    await tablet.ink(u, rm_page([line([(0, 0), (10, 5)])]))
+    await bridge.feed.observe()
+    assert (await client.get(f"/api/docs/{u}/strokes")).json()["count"] == 1
+    body = (await client.get(f"/api/docs/{u}/strokes", params={"removed": True})).json()
+    assert body["removed"] is True and body["count"] == 2
+    gone = next(s for s in body["strokes"] if s["id"] == "1:500")
+    assert gone["removed_at"].endswith("Z")

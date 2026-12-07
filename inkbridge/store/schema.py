@@ -9,7 +9,8 @@ log = logging.getLogger(__name__)
 
 # The schema as of v0.2.1, the baseline every database starts from. Do not edit it: change the
 # schema by appending to MIGRATIONS. {float} is REAL on SQLite (8 bytes) and DOUBLE PRECISION on
-# Postgres (whose REAL is 4 bytes, too coarse for epoch timestamps).
+# Postgres (whose REAL is 4 bytes, too coarse for epoch timestamps). Steps may also use {blob}:
+# BLOB on SQLite, BYTEA on Postgres.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS docs (
   doc_id          TEXT PRIMARY KEY,   -- rm-xxxxxx, rm-xxxxxx.2 for split parts, ext-... for unknown docs
@@ -174,13 +175,63 @@ MIGRATIONS: list[str] = [
     """
     ALTER TABLE schema_version ADD COLUMN compatible INTEGER NOT NULL DEFAULT 0 -- newest BREAKING step applied
     """,
+    # 8: the pen items themselves, kept for good, with when they were first seen. A .rm file carries
+    # the order of a page's items (the item ID's counter counts up as the tablet writes) but not
+    # their time, so each item is stamped with `at`, the observation it was first seen in. Points
+    # are stored in the tablet's own 14-byte layout ({blob}); a highlight's rectangles likewise, with
+    # their text in `text`. `origin` says how the item was learned: "sync" from the change feed,
+    # "import" for ink that was already on the tablet (dated to the import's start, see
+    # stroke_import). An erased or undone item stays, with `removed_at`; an undo clears it.
+    # stroke_pages tracks what was last recorded of each page, so the importer can find the pages
+    # never recorded. None of it is pruned: the cloud's .rm files stay the geometry of record, this
+    # adds the ordering and the timing.
+    """
+    CREATE TABLE IF NOT EXISTS strokes (
+      rm_uuid    TEXT NOT NULL,
+      page_id    TEXT NOT NULL,
+      item_id    TEXT NOT NULL,                                            -- "<author>:<counter>", stable across syncs
+      author     INTEGER NOT NULL,
+      counter    INTEGER NOT NULL,                                         -- order of writing, by the tablet
+      kind       TEXT NOT NULL,                                            -- stroke | highlight
+      tool       INTEGER NOT NULL,                                         -- rmscene Pen; 0 for a highlight
+      color      INTEGER NOT NULL,                                         -- rmscene PenColor
+      rgba       INTEGER,                                                  -- 0xRRGGBBAA, if the page gives one
+      thickness  {float} NOT NULL,                                         -- the pen's thickness setting
+      anchor     TEXT,                                                     -- text character its group hangs from
+      hidden     INTEGER NOT NULL DEFAULT 0,                               -- 1: on a hidden layer
+      x0         {float} NOT NULL,                                         -- bounding box, .rm units
+      y0         {float} NOT NULL,
+      x1         {float} NOT NULL,
+      y1         {float} NOT NULL,
+      n_points   INTEGER NOT NULL,                                         -- POINT records (rects for a highlight)
+      points     {blob} NOT NULL,                                          -- scene.POINT per sample; scene.RECT per rect
+      text       TEXT,                                                     -- the highlighted text
+      ink        TEXT NOT NULL,                                            -- the .rm hash it was first seen in
+      origin     TEXT NOT NULL,                                            -- sync | import
+      at         {float} NOT NULL,                                         -- when the bridge first saw it (not pen time)
+      removed_at {float},                                                  -- seen gone (erased, undone, document deleted)
+      PRIMARY KEY (rm_uuid, page_id, item_id)
+    );
+    CREATE INDEX IF NOT EXISTS strokes_doc ON strokes(rm_uuid, at, counter, author);
+    CREATE TABLE IF NOT EXISTS stroke_pages (
+      rm_uuid     TEXT NOT NULL,
+      page_id     TEXT NOT NULL,
+      ink         TEXT NOT NULL,                                           -- .rm hash last recorded; "": none
+      recorded_at {float} NOT NULL,
+      PRIMARY KEY (rm_uuid, page_id)
+    );
+    CREATE TABLE IF NOT EXISTS stroke_import (
+      id         INTEGER PRIMARY KEY,                                      -- one row: 1
+      started_at {float} NOT NULL                                          -- ink already there is dated to this
+    )
+    """,
 ]
 # The numbers (1-based) of the steps that releases without them cannot run with.
 BREAKING: set[int] = set()
 
 
 def migrate(execute: Callable[[str], Any], float_type: str, migrations: Sequence[str] | None = None,
-            breaking: set[int] | None = None) -> int:
+            breaking: set[int] | None = None, blob_type: str = "BLOB") -> int:
     """Apply the migrations not yet recorded in schema_version; return the resulting version.
 
     `execute` runs one statement on a connection the caller holds a transaction (and, on Postgres,
@@ -201,7 +252,7 @@ def migrate(execute: Callable[[str], Any], float_type: str, migrations: Sequence
         log.warning("the database was migrated by a newer release; using it as it is",
                     extra={"schema_version": current, "known": len(migrations)})
     for version, step in enumerate(migrations[current:], start=current + 1):
-        for stmt in statements(step.format(float=float_type)):
+        for stmt in statements(step.format(float=float_type, blob=blob_type)):
             execute(stmt)
         execute(f"UPDATE schema_version SET version = {version}")
         if version in breaking:

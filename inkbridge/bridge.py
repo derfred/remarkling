@@ -22,6 +22,7 @@ from .tablet.changes import Feed
 from .tablet.cloud import CloudTransport
 from .tablet.library import Library
 from .tablet.organise import Organiser
+from .tablet.strokes import Strokes
 
 
 class InkBridge:
@@ -74,7 +75,11 @@ class InkBridge:
 
     @cached_property
     def feed(self) -> Feed:
-        return Feed(self.transport, self.library, self.store)
+        return Feed(self.transport, self.library, self.store, self.strokes)
+
+    @cached_property
+    def strokes(self) -> Strokes:
+        return Strokes(self.transport, self.store)
 
     @cached_property
     def text_index(self) -> TextIndex:

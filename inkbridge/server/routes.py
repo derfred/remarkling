@@ -85,6 +85,17 @@ async def ink(doc: str, since: str | None = None, pages: str | None = None, deta
     return await get_bridge().reader.ink(await _node(doc), since, pages, detail)
 
 
+@router.get("/docs/{doc}/strokes")
+async def strokes(doc: str, page: str | None = None, since: str | None = None, removed: bool = False,
+                  limit: int = Query(2000, ge=1, le=10000)):
+    """The strokes stored for the document, by first-seen time then write order, each with `at`, when
+    it was first seen (the tablet's .rm files carry order, not time), `origin` (sync | import), and
+    its pen data. removed=true includes strokes seen gone (erased, undone), with `removed_at`."""
+    node = await _node(doc)
+    return get_bridge().reader.strokes(node, since=parse_time(since, "since"), page=page, removed=removed,
+                                       limit=limit)
+
+
 @router.get("/docs/{doc}/pages")
 async def pages(doc: str):
     """Every page as rendered, in tablet order: number, page ID, the PDF page behind it, ink, size in points."""

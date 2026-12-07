@@ -128,7 +128,7 @@ async def search(ctx: Context, query: str = "", within: list[str] | None = None,
 
 
 @tool(READ)
-async def read(doc: str, what: Literal["info", "text", "ink", "pages"] = "info", pages: str | None = None,
+async def read(doc: str, what: Literal["info", "text", "ink", "pages", "strokes"] = "info", pages: str | None = None,
                since: str | None = None, skip: int = 0) -> list:
     """Read a document.
 
@@ -136,6 +136,10 @@ async def read(doc: str, what: Literal["info", "text", "ink", "pages"] = "info",
     text: per page the printed and typed text, highlighted passages and transcripts.
     ink: what was written, as JSON regions (where, the printed text beside it, named answer areas) and an
     image of each. since: an ink version, for only what was added after it (older ink is drawn pale).
+    strokes: every pen stroke and highlight the server has stored for the document, by first-seen time
+    then write order, each with the time it was first seen and origin (sync | import); only the ones
+    still there — erased or undone ones are not delivered here. since here is a time (ISO or epoch),
+    not an ink version, because the tablet's files carry the order of the strokes, not their time.
     pages: images of whole pages, ink included; needs pages.
 
     pages: "1,3,5-8". At most 8 images come at a time: skip that many to go on."""
@@ -145,6 +149,8 @@ async def read(doc: str, what: Literal["info", "text", "ink", "pages"] = "info",
     node = await bridge.library.get(doc)
     if what == "text":
         return [_json(await bridge.reader.text(node, pages))]
+    if what == "strokes":
+        return [_json(bridge.reader.strokes(node, since=parse_time(since, "since")))]
     if what == "ink":
         found = await bridge.reader.ink(node, since, pages)
         which, images, total = await bridge.reader.strips(node, found, MAX_IMAGES, max(0, skip))
