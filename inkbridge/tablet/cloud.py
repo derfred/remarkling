@@ -15,12 +15,15 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import struct
 import time
 import uuid as uuid_lib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable, Iterable, Protocol, Sequence
 
 import httpx
@@ -113,8 +116,45 @@ ROOT_SCHEMA = "4"
 DOC_SCHEMA = "3"
 
 
+# As a `max_age`: the newest root this client has seen, however long ago; asks only if it has seen none.
+KNOWN = math.inf
+# How long a refused caller is told to wait when the cloud does not say. The limit has been seen to
+# let one root request through every 2 to 7 s once a burst of 20 to 30 is used up.
+RETRY_AFTER_S = 7
+
+
 class CloudError(RuntimeError):
     pass
+
+
+class RateLimited(CloudError):
+    """The cloud answered 429. It limits how often an account may ask for the root; the poller and the
+    server share that. `retry_after` is in whole seconds."""
+
+    def __init__(self, what: str, retry_after: float | None = None):
+        self.retry_after = max(1, math.ceil(RETRY_AFTER_S if retry_after is None else retry_after))
+        super().__init__(f"{what}: 429, too many requests; try again in {self.retry_after} s")
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """A Retry-After header, in seconds or an HTTP date, as seconds from now. None if there is none."""
+    value = (value or "").strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        return max(0.0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def check_limit(r: httpx.Response, method: str, path: str) -> None:
+    """Raise RateLimited for a 429. Its headers are logged: how the limit works is not documented."""
+    if r.status_code != 429:
+        return
+    log.warning("cloud rate limit", extra={
+        "method": method, "path": path, "retry_after": r.headers.get("retry-after"),
+        "headers": {k: v for k, v in r.headers.items() if k.lower() != "set-cookie"}})
+    raise RateLimited(f"{method} {path}", parse_retry_after(r.headers.get("retry-after")))
 
 
 @dataclass
@@ -173,6 +213,16 @@ class Index:
 
     def put(self, entry: Entry) -> None:
         self.entries = [e for e in self.entries if e.id != entry.id] + [entry]
+
+
+@dataclass(frozen=True)
+class Root:
+    """The root index as of a moment."""
+
+    hash: str
+    generation: int
+    index: Index
+    at: float  # time.monotonic() when it was asked for, or written
 
 
 def sha256(data: bytes) -> str:
@@ -316,6 +366,8 @@ class CloudTransport:
         self._listing: tuple[str, list[tuple[Entry, dict]]] | None = None
         # (root hash, uuid -> (entry, index, metadata)) of the last listed root, the trash included.
         self._entries: tuple[str, dict[str, tuple[Entry, Index, dict]]] | None = None
+        # The newest root seen, read or written by this client.
+        self._known: Root | None = None
         # Told the hash of every document index this client is about to make current (see Store.own_write).
         self.on_write: Callable[[str], None] | None = None
         self.blob_fetches = 0
@@ -330,6 +382,7 @@ class CloudTransport:
             f"{self.auth_host}/token/json/2/user/new",
             headers={"Authorization": f"Bearer {self.device_token}"},
         )
+        check_limit(r, "POST", "/token/json/2/user/new")
         if r.status_code != 200:
             raise CloudError(f"user token refresh failed: {r.status_code} {r.text[:200]}")
         self._user_token = r.text.strip()
@@ -338,7 +391,7 @@ class CloudTransport:
     async def _request(self, method: str, path: str, **kw) -> httpx.Response:
         """A sync API request: a 401 refreshes the user token once; a network error or a 5xx is
         retried after each of `retry_delays`. Every request is safe to repeat: blobs are content
-        addressed and a root swap checks the generation."""
+        addressed and a root swap checks the generation. A 429 is not retried: RateLimited."""
         token = self._user_token or await self._refresh_user_token()
         extra = kw.pop("headers", {})
         refreshed = False
@@ -360,6 +413,7 @@ class CloudTransport:
                 log.warning("cloud error; retrying", extra={"method": method, "path": path, "status": r.status_code})
                 await asyncio.sleep(delay)
                 continue
+            check_limit(r, method, path)
             return r
 
     @property
@@ -440,13 +494,29 @@ class CloudTransport:
         return h
 
     async def get_root(self) -> tuple[str, int, Index]:
+        """The cloud's current root: (hash, generation, index). This is the request it limits."""
+        asked = time.monotonic()
         r = await self._request("GET", "/sync/v4/root")
         if r.status_code != 200:
             raise CloudError(f"GET root: {r.status_code} {r.text[:200]}")
         info = r.json()
         root_hash, generation = info["hash"], int(info.get("generation", 0))
         index = Index.parse(await self.get_blob(root_hash, "root.docSchema")) if root_hash else Index(ROOT_SCHEMA, [])
+        self._saw(Root(root_hash, generation, index, asked))
         return root_hash, generation, index
+
+    def _saw(self, root: Root) -> None:
+        """Remember a root as the newest, unless its request overlapped one that saw a later root."""
+        known = self._known
+        if known is None or root.at >= known.at or root.generation > known.generation:
+            self._known = root
+
+    async def root(self, max_age: float = 0.0) -> Root:
+        """The root as it is now or, with `max_age`, the newest one seen if that is at most so many
+        seconds old. After a commit of this client's, `KNOWN` gives at least what it wrote."""
+        if self._known is None or max_age <= 0 or time.monotonic() - self._known.at > max_age:
+            await self.get_root()
+        return self._known
 
     async def _put_root(self, index: Index, generation: int) -> bool:
         index = Index(ROOT_SCHEMA, index.entries)  # upgrade a v3 root on first write
@@ -457,6 +527,11 @@ class CloudTransport:
             return False
         if r.status_code not in (200, 201):
             raise CloudError(f"PUT root: {r.status_code} {r.text[:200]}")
+        try:
+            generation = int(r.json()["generation"])
+        except (ValueError, KeyError, TypeError):
+            generation += 1  # only compared with others, and later ones are higher
+        self._saw(Root(h, generation, index, time.monotonic()))
         return True
 
     # --- documents --------------------------------------------------------------------------
@@ -513,13 +588,13 @@ class CloudTransport:
                                        "blob_fetches": self.blob_fetches - fetches})
         return docs
 
-    async def entries(self) -> tuple[str, dict[str, tuple[Entry, Index, dict]]]:
+    async def entries(self, max_age: float = 0.0) -> tuple[str, dict[str, tuple[Entry, Index, dict]]]:
         """The current root's hash and every document and folder in it (the trash included): entry,
-        file index and metadata by UUID. One request while nothing changed."""
-        root_hash, _, root = await self.get_root()
+        file index and metadata by UUID. One request while nothing changed; see `root` for `max_age`."""
+        root = await self.root(max_age)
         while True:
-            await self._all_docs(root_hash, root)
-            if self._entries is not None and self._entries[0] == root_hash:
+            await self._all_docs(root.hash, root.index)
+            if self._entries is not None and self._entries[0] == root.hash:
                 return self._entries
             # A concurrent listing moved on to another root; list this one again.
             self._listing = None
@@ -582,10 +657,18 @@ class CloudTransport:
     async def _commit(self, mutate) -> None:
         """Apply `mutate(root_index) -> None` (which may upload blobs) and swap the root, retrying on conflicts."""
         async with self._lock:
+            written: dict[str, str] = {}  # entry ID -> hash, of what the last attempt changed
             for attempt in range(1, 6):
                 _, generation, root = await self.get_root()
+                if written and all((e := root.get(i)) is not None and e.hash == h for i, h in written.items()):
+                    # The swap went through but its answer was lost, so its repeat was refused. Another
+                    # attempt would apply `mutate` twice.
+                    log.info("root swap had gone through", extra={"attempt": attempt})
+                    return
                 before = {e.hash for e in root.entries}
+                root = Index(root.schema, list(root.entries))  # the one read stays as it is
                 await mutate(root)
+                written = {e.id: e.hash for e in root.entries if e.hash not in before}
                 if self.on_write is not None:
                     for e in root.entries:
                         if e.hash not in before:
@@ -616,8 +699,8 @@ class CloudTransport:
             found = await self._folder_uuid("/".join(walked), docs)
             if found is None:
                 found = await self._create_folder(name, parent)
-                root_hash, _, root = await self.get_root()
-                docs = await self._all_docs(root_hash, root)
+                new = await self.root(KNOWN)
+                docs = await self._all_docs(new.hash, new.index)
             parent = found
         return parent
 

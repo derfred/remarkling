@@ -4,6 +4,10 @@ You can find, read, push and change documents on the user's tablet, and follow w
 remarkling only carries: reading handwriting and acting on it is your job. Responses are JSON unless
 said otherwise; errors are `{"detail": "..."}`. The examples use `$B` for the base URL, without `/api`.
 
+The reMarkable cloud limits how often it can be asked, for all users of this service together. A 429 says that
+limit is reached: wait the seconds in `Retry-After`, then go on with one request at a time. A write answered
+429 was not made, so send it again.
+
 `{doc}` is a UUID, the `rm-xxxxxx` ID of a push, or a name only one document has (URL-encoded). For a
 path use `GET /api/docs?path=/Work/Notes`. `{page}` is a number (from 1) or a page ID.
 

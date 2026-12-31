@@ -1,3 +1,5 @@
+import base64
+
 import pytest
 from starlette.testclient import TestClient
 
@@ -7,6 +9,10 @@ from inkbridge.push.pusher import PushResult
 from inkbridge.tablet.cloud import CloudError
 from inkbridge.tablet.ink import NO_INK
 from rmfixtures import line, rm_page, sample_pdf
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
 
 
 async def test_healthz_is_open(client):
@@ -209,3 +215,38 @@ async def test_push_with_layout(client):
     assert r.status_code == 400 and "layout must be" in r.json()["detail"]
     r = await client.post("/api/docs", files={"file": ("x.md", b"# Hi", "text/markdown")}, data={"layout": "tall"})
     assert r.status_code == 400 and "layout does not apply to markdown" in r.json()["detail"]
+
+
+async def test_the_cloud_s_rate_limit_is_a_429_and_nothing_was_written(client, tablet, cloud_fake):
+    pushed = (await client.post("/api/docs", json={"pdf_base64": _b64(sample_pdf()), "title": "Spec"})).json()
+    url = f"/api/docs/{pushed['doc_id']}"
+    cloud_fake.limit_headers = {"Retry-After": "4"}
+    cloud_fake.serve_root = [False]
+    r = await client.get(url)
+    assert r.status_code == 429 and r.headers["retry-after"] == "4" and "reMarkable cloud" in r.json()["detail"]
+    for served in ([False], [True, False]):  # finding the folder, then committing
+        cloud_fake.serve_root = list(served)
+        r = await client.post("/api/docs", json={"pdf_base64": _b64(sample_pdf()), "title": "Other"})
+        assert r.status_code == 429 and [d.name for d in await tablet.t.listed()] == [f"Spec · {pushed['doc_id']}"]
+    cloud_fake.serve_root = [True, True, False]  # the limit reached only after the commit
+    assert (await client.post("/api/docs", json={"pdf_base64": _b64(sample_pdf()), "title": "Other"})).status_code == 200
+
+
+async def test_root_requests_per_call(client, cloud_fake):
+    """The requests the cloud limits: a write must not make one after its commit."""
+    doc = {"pdf_base64": _b64(sample_pdf()), "title": "Spec"}
+    url = f"/api/docs/{(await client.post('/api/docs', json=doc)).json()['doc_id']}"
+
+    async def cost(method, path, **kw):
+        before = cloud_fake.root_gets
+        r = await client.request(method, path, **kw)
+        assert r.status_code == 200, r.text
+        return cloud_fake.root_gets - before
+
+    assert await cost("GET", url) == 1
+    assert await cost("GET", url + "/strokes") == 1
+    assert await cost("POST", "/api/docs", json=doc) == 2  # the folder, the commit
+    assert await cost("PATCH", url, json={"name": "New"}) == 2  # the document, the commit
+    assert await cost("PATCH", url, json={"folder": "/Inbox"}) == 3
+    assert await cost("PATCH", url, json={"context": {"a": 1}}) == 1
+    assert await cost("DELETE", url) == 2

@@ -26,7 +26,7 @@ from starlette.staticfiles import StaticFiles
 from . import routes
 from ..config import get_settings
 from ..push import sources
-from ..tablet.cloud import CloudError
+from ..tablet.cloud import CloudError, RateLimited
 from .explorer import KINDS, CacheSnapshot
 from ..errors import BadRequest, Conflict, NotFound
 from ..bridge import get_bridge
@@ -65,7 +65,8 @@ def _mcp_app():
 def _error(e: Exception) -> tuple[int, str] | None:
     """The status and detail an error gets, the same on every route: 400 for a request that cannot be
     used, 404 for something that is not there, 409 for one at odds with what is, 413 and 415 for
-    files, 502 when the reMarkable cloud failed (worth a retry). None: a bug, 500."""
+    files, 429 when the reMarkable cloud's rate limit is reached, 502 when it failed (worth a retry).
+    None: a bug, 500. The limit is not a 503: proxies repeat a 5xx at once, which only adds requests."""
     if isinstance(e, UploadError):
         return e.status, str(e)
     if isinstance(e, sources.WrongKind):
@@ -76,6 +77,8 @@ def _error(e: Exception) -> tuple[int, str] | None:
         return 409, str(e)
     if isinstance(e, (NotFound, PageNotFound, FileNotFoundError)):
         return 404, str(e)
+    if isinstance(e, RateLimited):
+        return 429, f"reMarkable cloud: {e}"
     if isinstance(e, (CloudError, httpx.TransportError)):
         return 502, f"reMarkable cloud: {e}"
     if isinstance(e, ValueError):  # content a renderer could not use
@@ -88,7 +91,8 @@ async def _handle(request: Request, e: Exception):
     found = _error(e)
     if found is None:
         raise e
-    return JSONResponse({"detail": found[1]}, found[0])
+    headers = {"Retry-After": str(e.retry_after)} if isinstance(e, RateLimited) else None
+    return JSONResponse({"detail": found[1]}, found[0], headers=headers)
 
 
 @asynccontextmanager
