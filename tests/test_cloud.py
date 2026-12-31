@@ -1,10 +1,15 @@
+import asyncio
 import json
+import time
 from http import HTTPStatus
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from websockets.asyncio.server import serve
 
+from inkbridge.tablet import cloud as cloud_module
+from inkbridge.tablet import staleness
 from inkbridge.tablet.cloud import (
     KNOWN,
     RETRY_AFTER_S,
@@ -407,3 +412,120 @@ async def test_a_swap_whose_answer_was_lost_is_not_made_twice(cloud):
     fake.conflict_next = True  # refused for real: applied again, on the new root
     await t.edit(u, change)
     assert calls == 3 and [d.name for d in await t.listed()] == ["Spec++"]
+
+
+# --- the remembered root ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The transport's clock, moved by hand and by its sleeps."""
+    clock = SimpleNamespace(now=1000.0, slept=[], time=time.time)
+    clock.monotonic = lambda: clock.now
+    sleep = asyncio.sleep
+
+    async def advance(s):
+        clock.slept.append(s)
+        clock.now += s
+        await sleep(0)
+
+    monkeypatch.setattr(cloud_module, "time", clock)
+    monkeypatch.setattr(cloud_module.asyncio, "sleep", advance)
+    return clock
+
+
+@pytest.fixture
+def remembering(cloud, clock):
+    """The client as deployed: it remembers the root, and waits for the cloud."""
+    fake, t = cloud
+    t.root_max_age, t.root_wait_s = cloud_module.ROOT_MAX_AGE_S, cloud_module.ROOT_WAIT_S
+    return fake, t
+
+
+async def test_reading_for_a_minute_costs_six_root_requests(remembering, clock):
+    fake, t = remembering
+    for _ in range(240):  # four a second
+        await t.entries()
+        clock.now += 0.25
+    assert fake.root_gets <= 6
+
+
+async def test_simultaneous_callers_share_a_request(cloud):
+    fake, t = cloud  # asks every time
+    inner = fake.handler
+
+    async def slow(request):
+        await asyncio.sleep(0.01)
+        return inner(request)
+
+    t.client = httpx.AsyncClient(transport=httpx.MockTransport(slow))
+    roots = await asyncio.gather(*(t.root(0) for _ in range(20)))
+    assert fake.root_gets == 2  # those who came during the first share the second
+    fake.serve_root = [False] * 5
+    refused = await asyncio.gather(*(t.root(0) for _ in range(20)), return_exceptions=True)
+    assert all(isinstance(r, RateLimited) for r in refused) and fake.root_gets == 3  # so is a refusal
+    assert {r.hash for r in roots} == {fake.root}
+
+
+async def test_the_change_feed_outdates_a_remembered_root(remembering, clock):
+    fake, t = remembering
+    first = await t.root()
+    asked = clock.now
+    clock.now += 1
+    t.recorded(first.hash)  # the feed caught up with it
+    assert await t.root() is first
+    t.recorded("newer")
+    t._saw(Root(first.hash, first.generation, first.index, asked))  # a request from before that, answered now
+    clock.now += 1
+    assert (await t.root()).at == clock.now and fake.root_gets == 2
+    await t.root()
+    assert fake.root_gets == 2
+
+
+async def test_reading_falls_back_on_an_older_root(remembering, clock):
+    fake, t = remembering
+    first = await t.root()
+    clock.now += 60
+    fake.serve_root = [False]
+    with staleness.watch():
+        assert await t.root() is first and staleness.as_of()
+        clock.now += 1
+        assert await t.root() is first and fake.root_gets == 2  # not asked again so soon
+    with pytest.raises(RateLimited):  # who names an age gets it, or nothing
+        fake.serve_root = [False] * 9
+        await t.root(10)
+    fake.serve_root = [False] * 9
+    clock.now += cloud_module.STALE_MAX_S
+    with pytest.raises(RateLimited):
+        await t.root()
+    fake.serve_root = []
+    with staleness.watch():
+        assert (await t.root()).at == clock.now and staleness.as_of() is None
+
+
+async def test_a_write_waits_for_the_cloud(remembering, clock):
+    fake, t = remembering
+    u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
+    fake.serve_root = [False, False]
+    await t.trash(u)
+    assert clock.slept == [RETRY_AFTER_S] * 2 and (await t.entries())[1][u][2]["parent"] == "trash"
+    clock.slept.clear()
+    fake.serve_root = [False] * 9
+    with pytest.raises(RateLimited):
+        await t.trash(u)
+    assert sum(clock.slept) <= cloud_module.ROOT_WAIT_S
+    clock.slept.clear()
+    fake.serve_root, fake.limit_headers = [False], {"Retry-After": "60"}
+    with pytest.raises(RateLimited):  # longer than a caller is kept waiting: says so at once
+        await t.trash(u)
+    assert clock.slept == []
+
+
+async def test_a_folder_made_meanwhile_is_not_made_twice(remembering, clock):
+    fake, t = remembering
+    await t.entries()
+    clock.now += 1
+    made = await Client("device", "https://auth.test", "https://sync.test", client=t.client).ensure_folder("Work")
+    assert await t.ensure_folder("Work") == made
+    asked = fake.root_gets
+    assert await t.ensure_folder("Work") == made and fake.root_gets == asked

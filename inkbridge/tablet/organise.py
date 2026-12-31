@@ -20,7 +20,7 @@ class Organiser:
                      **info: Any) -> Node:
         """Rename, move, tag, pin, trash or restore a document or folder; `info` may set its context
         and replaces (None clears them). Returns what it is now."""
-        node = await self.library.get(ref, folders=True)
+        node = await self.library.get(ref, folders=True, max_age=self.library.recent)
         if name is not None and not name.strip():
             raise BadRequest("name must not be empty")
         if node.folder and (tags is not None or info):
@@ -28,7 +28,7 @@ class Organiser:
         if trashed and folder is not None:
             raise BadRequest("either trash it or move it")
         if info.get("replaces"):
-            info["replaces"] = (await self.library.get(info["replaces"])).uuid
+            info["replaces"] = (await self.library.get(info["replaces"], max_age=self.library.recent)).uuid
             if info["replaces"] == node.uuid:
                 raise BadRequest("a document cannot replace itself")
         fields: dict[str, Any] = {}
@@ -70,7 +70,7 @@ class Organiser:
 
     async def trash(self, ref: str) -> dict[str, Any]:
         """Move a document or folder to the tablet's trash, where the user can still restore it."""
-        node = await self.library.get(ref, folders=True)
+        node = await self.library.get(ref, folders=True, max_age=self.library.recent)
         if not node.trashed:
             await self.transport.trash(node.uuid)
         return {"trashed": node.uuid, "name": node.title}

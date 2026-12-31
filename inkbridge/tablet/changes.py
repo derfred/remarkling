@@ -71,7 +71,7 @@ class Feed:
         records the state."""
         async with self._lock:
             known = self.store.feed_root()
-            root, nodes = await self.library.snapshot()
+            root, nodes = await self.library.snapshot(0)
             if root == known:
                 return []
             if known is None:

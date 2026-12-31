@@ -165,3 +165,15 @@ def test_create_upload_url_comes_from_the_request(bridge, monkeypatch, headers, 
     result = json.loads(body["result"]["content"][0]["text"])
     assert result["upload_url"].startswith(expected), result
     assert bridge_module.get_bridge() is bridge
+
+
+async def test_answers_from_an_older_state_say_so(bridge, tablet, cloud_fake):
+    u = await tablet.upload(notebook([rm_page([line([(0, 1), (2, 3)])])]), "Notes")
+    assert "stale" not in (await call("search", query="notes"))[0]
+    cloud_fake.serve_root = [False] * 9
+    found, _ = await call("search", query="notes")
+    assert found["documents"][0]["uuid"] == u and "rate limit" in found["stale"]["why"]
+    info, blocks = await call("read", doc=u)
+    assert info["uuid"] == u and blocks[-1].text.startswith(f"This is the tablet as of {found['stale']['as_of'][:10]}")
+    with pytest.raises(ToolError, match="try again in"):
+        await call("update", doc=u, pinned=True)

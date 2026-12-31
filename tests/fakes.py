@@ -71,7 +71,11 @@ class Listed:
 
 
 class Client(CloudTransport):
-    """The client, with what only tests do."""
+    """The client, with what only tests do. It asks for the root every time and takes no for an answer."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.root_max_age = self.root_wait_s = 0
 
     async def upload_pdf(self, pdf: bytes, name: str, folder: str) -> str:
         return await self.upload_document(pdf_files(pdf), name, folder)

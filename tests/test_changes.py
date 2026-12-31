@@ -279,3 +279,34 @@ async def test_dropped_events_are_said(bridge, tablet, clock):
     floor = bridge.store.events_floor()
     assert floor > 1 and "missed" in await bridge.changes(floor - 1)
     assert "missed" not in await bridge.changes(floor)
+
+
+async def test_what_the_feed_reported_can_be_read_at_once(bridge, tablet, cloud_fake):
+    """The server remembers the root for some seconds, but the poller may have seen a newer one."""
+    from fakes import transport
+    from inkbridge.bridge import InkBridge
+
+    poller = InkBridge(bridge.settings, bridge.store, transport(cloud_fake, bridge.store))
+    poller.transport.root_max_age = bridge.transport.root_max_age = 10
+    u = await tablet.upload(notebook([strokes(1)]), "Notes")
+    await poller.feed.observe()
+    cursor = (await bridge.changes())["cursor"]
+    old = (await bridge.library.get(u)).ink_version
+    await tablet.ink(u, strokes(2))
+    assert (await bridge.library.get(u)).ink_version == old  # remembered
+    await poller.feed.observe()  # asks, however recent the root it remembers
+    [event] = (await bridge.changes(cursor))["events"]
+    asked = cloud_fake.root_gets
+    assert (await bridge.library.get(u)).ink_version == event["to"] != old
+    await bridge.library.get(u)
+    assert cloud_fake.root_gets == asked + 1
+
+
+async def test_observing_does_not_go_by_an_older_state(bridge, tablet, cloud_fake):
+    from inkbridge.tablet.cloud import RateLimited
+
+    await tablet.upload(notebook([strokes(1)]), "Notes")
+    await bridge.feed.observe()
+    cloud_fake.serve_root = [False]
+    with pytest.raises(RateLimited):  # the poller tries again
+        await bridge.feed.observe()

@@ -24,6 +24,7 @@ from ..push import sources
 from ..tablet.changes import KINDS
 from ..errors import BadRequest
 from ..tablet.library import parse_time
+from ..tablet.staleness import marked
 from ..push.pusher import Target
 from ..bridge import get_bridge
 from ..document.renderer import PageNotFound
@@ -57,15 +58,15 @@ async def search(
     in_: str | None = Query(None, alias="in"),
     limit: int = Query(20, ge=1, le=500), offset: int = Query(0, ge=0),
 ):
-    return await get_bridge().searcher.search(
+    return marked(await get_bridge().searcher.search(
         q, within=words(in_), path=path, folder=folder, recursive=recursive, tag=tag, kind=type,
         modified_since=parse_time(modified_since, "modified_since"),
-        opened_since=parse_time(opened_since, "opened_since"), trashed=trashed, sort=sort, limit=limit, offset=offset)
+        opened_since=parse_time(opened_since, "opened_since"), trashed=trashed, sort=sort, limit=limit, offset=offset))
 
 
 @router.get("/docs/{doc}")
 async def info(doc: str):
-    return await get_bridge().info(doc)
+    return marked(await get_bridge().info(doc))
 
 
 # --- read -------------------------------------------------------------------------------------
@@ -77,12 +78,12 @@ async def _node(doc: str):
 
 @router.get("/docs/{doc}/text")
 async def text(doc: str, pages: str | None = None):
-    return await get_bridge().reader.text(await _node(doc), pages)
+    return marked(await get_bridge().reader.text(await _node(doc), pages))
 
 
 @router.get("/docs/{doc}/ink")
 async def ink(doc: str, since: str | None = None, pages: str | None = None, detail: str = "regions"):
-    return await get_bridge().reader.ink(await _node(doc), since, pages, detail)
+    return marked(await get_bridge().reader.ink(await _node(doc), since, pages, detail))
 
 
 @router.get("/docs/{doc}/strokes")
@@ -92,15 +93,15 @@ async def strokes(doc: str, page: str | None = None, since: str | None = None, r
     it was first seen (the tablet's .rm files carry order, not time), `origin` (sync | import), and
     its pen data. removed=true includes strokes seen gone (erased, undone), with `removed_at`."""
     node = await _node(doc)
-    return get_bridge().reader.strokes(node, since=parse_time(since, "since"), page=page, removed=removed,
-                                       limit=limit)
+    return marked(get_bridge().reader.strokes(node, since=parse_time(since, "since"), page=page, removed=removed,
+                                              limit=limit))
 
 
 @router.get("/docs/{doc}/pages")
 async def pages(doc: str):
     """Every page as rendered, in tablet order: number, page ID, the PDF page behind it, ink, size in points."""
     renderer = await get_bridge().reader.renderer(await _node(doc))
-    return {"pages": [p.as_dict() for p in renderer.pages]}
+    return marked({"pages": [p.as_dict() for p in renderer.pages]})
 
 
 @router.get("/docs/{doc}/pages/{page}.png")
@@ -266,7 +267,7 @@ async def delete_transcript(doc: str, page: str, kind: str = "text"):
 
 @router.get("/docs/{doc}/transcripts")
 async def transcripts(doc: str, kind: str | None = None):
-    return await get_bridge().transcripts.list(doc, kind)
+    return marked(await get_bridge().transcripts.list(doc, kind))
 
 
 # --- follow -----------------------------------------------------------------------------------

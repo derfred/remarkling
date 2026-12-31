@@ -30,6 +30,8 @@ import httpx
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from . import staleness
+
 log = logging.getLogger(__name__)
 
 
@@ -121,6 +123,12 @@ KNOWN = math.inf
 # How long a refused caller is told to wait when the cloud does not say. The limit has been seen to
 # let one root request through every 2 to 7 s once a burst of 20 to 30 is used up.
 RETRY_AFTER_S = 7
+# How old a root reading makes do with, so many reads cost one request; see CloudTransport.root.
+ROOT_MAX_AGE_S = 10.0
+# How old a root reading makes do with while the cloud refuses to be asked.
+STALE_MAX_S = 900.0
+# How long a write waits for the cloud to let it ask.
+ROOT_WAIT_S = 20.0
 
 
 class CloudError(RuntimeError):
@@ -366,8 +374,13 @@ class CloudTransport:
         self._listing: tuple[str, list[tuple[Entry, dict]]] | None = None
         # (root hash, uuid -> (entry, index, metadata)) of the last listed root, the trash included.
         self._entries: tuple[str, dict[str, tuple[Entry, Index, dict]]] | None = None
+        self.root_max_age = ROOT_MAX_AGE_S
+        self.root_wait_s = ROOT_WAIT_S
         # The newest root seen, read or written by this client.
         self._known: Root | None = None
+        self._outdated_at = -math.inf  # a root asked for before this may be older than the change feed's
+        self._asking = asyncio.Lock()  # one root request at a time, shared by those waiting for it
+        self._refused: tuple[float, float] = (-math.inf, -math.inf)  # the last 429: when, and until when
         # Told the hash of every document index this client is about to make current (see Store.own_write).
         self.on_write: Callable[[str], None] | None = None
         self.blob_fetches = 0
@@ -494,7 +507,8 @@ class CloudTransport:
         return h
 
     async def get_root(self) -> tuple[str, int, Index]:
-        """The cloud's current root: (hash, generation, index). This is the request it limits."""
+        """The cloud's current root: (hash, generation, index). This is the request it limits, so ask
+        through `root`."""
         asked = time.monotonic()
         r = await self._request("GET", "/sync/v4/root")
         if r.status_code != 200:
@@ -511,12 +525,70 @@ class CloudTransport:
         if known is None or root.at >= known.at or root.generation > known.generation:
             self._known = root
 
-    async def root(self, max_age: float = 0.0) -> Root:
-        """The root as it is now or, with `max_age`, the newest one seen if that is at most so many
-        seconds old. After a commit of this client's, `KNOWN` gives at least what it wrote."""
-        if self._known is None or max_age <= 0 or time.monotonic() - self._known.at > max_age:
-            await self.get_root()
-        return self._known
+    def recorded(self, root_hash: str | None) -> None:
+        """The change feed has moved to this root. If it is not the one remembered, that may be the
+        older one: ask before using it again, so what the feed reported can be read."""
+        if self._known is not None and self._known.hash != root_hash:
+            self._outdated_at = time.monotonic()
+
+    def _remembered(self, age: float) -> Root | None:
+        """The newest root seen, if it is at most `age` seconds old and not outdated."""
+        known = self._known
+        if known is None or age == KNOWN:
+            return known
+        return known if known.at >= self._outdated_at and 0 < age and time.monotonic() - known.at <= age else None
+
+    async def root(self, max_age: float | None = None, until: float | None = None) -> Root:
+        """The newest root seen if it is recent enough, else the current one.
+
+        Without `max_age`, for reading: at most `root_max_age` seconds old or, while the cloud refuses
+        to be asked, STALE_MAX_S, which is noted in `staleness`. A `max_age` in seconds is kept to: 0
+        asks in any case, and `KNOWN` is what was seen last, which after a commit of this client's
+        includes it. With nothing to go by, a refusal is waited out for up to `root_wait_s` (or until
+        `until`, a time.monotonic()), then raised as RateLimited.
+        """
+        if until is None:
+            until = time.monotonic() + self.root_wait_s
+        age = self.root_max_age if max_age is None else max_age
+        while (found := self._remembered(age)) is None:
+            older = self._known if max_age is None else None
+            if older is not None and time.monotonic() - older.at > STALE_MAX_S:
+                older = None
+            try:
+                if older is None or time.monotonic() >= self._refused[1]:
+                    return await self._ask(age)
+            except RateLimited as e:
+                if older is None:
+                    if time.monotonic() + e.retry_after > until:
+                        raise
+                    log.info("waiting for the cloud's rate limit", extra={"wait_s": e.retry_after})
+                    await asyncio.sleep(e.retry_after)
+                    continue
+            age_s = time.monotonic() - older.at
+            log.info("reading an older state", extra={"root": older.hash, "age_s": round(age_s, 1)})
+            staleness.note(age_s)
+            return older
+        return found
+
+    async def _ask(self, age: float) -> Root:
+        """Ask for the root, one request at a time: who comes meanwhile waits, then shares the next one
+        with the others who did, its refusal too. (Or the one waited for, if `age` allows.)"""
+        asked = time.monotonic()
+        async with self._asking:
+            if (found := self._remembered(age)) is not None:
+                return found
+            if self._known is not None and self._known.at > max(asked, self._outdated_at):
+                return self._known
+            refused_at, refused_until = self._refused
+            if refused_at > asked:
+                raise RateLimited("GET /sync/v4/root", refused_until - time.monotonic())
+            try:
+                await self.get_root()
+            except RateLimited as e:
+                now = time.monotonic()
+                self._refused = (now, now + e.retry_after)
+                raise
+            return self._known
 
     async def _put_root(self, index: Index, generation: int) -> bool:
         index = Index(ROOT_SCHEMA, index.entries)  # upgrade a v3 root on first write
@@ -588,9 +660,9 @@ class CloudTransport:
                                        "blob_fetches": self.blob_fetches - fetches})
         return docs
 
-    async def entries(self, max_age: float = 0.0) -> tuple[str, dict[str, tuple[Entry, Index, dict]]]:
+    async def entries(self, max_age: float | None = None) -> tuple[str, dict[str, tuple[Entry, Index, dict]]]:
         """The current root's hash and every document and folder in it (the trash included): entry,
-        file index and metadata by UUID. One request while nothing changed; see `root` for `max_age`."""
+        file index and metadata by UUID. At most one request while nothing changed; see `root`."""
         root = await self.root(max_age)
         while True:
             await self._all_docs(root.hash, root.index)
@@ -624,7 +696,8 @@ class CloudTransport:
         (which carries page counts and file types). Blobs already cached cost no request.
         """
         fetches = self.blob_fetches
-        root_hash, _, root = await self.get_root()
+        current = await self.root(0)
+        root_hash, root = current.hash, current.index
         self._listing = None
         self._doc_cache.clear()  # go through the store, so rows missing there are refetched
         docs = await self._all_docs(root_hash, root)
@@ -656,10 +729,12 @@ class CloudTransport:
 
     async def _commit(self, mutate) -> None:
         """Apply `mutate(root_index) -> None` (which may upload blobs) and swap the root, retrying on conflicts."""
+        until = time.monotonic() + self.root_wait_s  # waiting for other commits included
         async with self._lock:
             written: dict[str, str] = {}  # entry ID -> hash, of what the last attempt changed
             for attempt in range(1, 6):
-                _, generation, root = await self.get_root()
+                current = await self.root(0, until)
+                generation, root = current.generation, current.index
                 if written and all((e := root.get(i)) is not None and e.hash == h for i, h in written.items()):
                     # The swap went through but its answer was lost, so its repeat was refused. Another
                     # attempt would apply `mutate` twice.
@@ -691,8 +766,12 @@ class CloudTransport:
 
     async def ensure_folder(self, path: str) -> str:
         """The UUID of the folder at `path`, created with any missing folders above it."""
-        root_hash, _, root = await self.get_root()
-        docs = await self._all_docs(root_hash, root)
+        started = time.monotonic()
+        root = await self.root(self.root_max_age)
+        docs = await self._all_docs(root.hash, root.index)
+        if root.at < started and await self._folder_uuid(path, docs) is None:
+            root = await self.root(0)  # it may have been made since
+            docs = await self._all_docs(root.hash, root.index)
         parent, walked = "", []
         for name in _segments(path):
             walked.append(name)
