@@ -5,7 +5,8 @@ transcribe ink with the configured recognizer (TRANSCRIBER_URL or TRANSCRIBER), 
 The cloud's notifications websocket wakes the loop: every sync (the tablet's, or a root swap by any
 other client) sends one message. A slow timer (POLL_FALLBACK_S) covers lost messages. Without a
 websocket (RM_NOTIFICATIONS_URL=off, or while reconnecting) it polls every
-POLL_INTERVAL_S instead. Old events are pruned once a day.
+POLL_INTERVAL_S instead. A poll that fails, e.g. on the cloud's rate limit, is tried again within a
+minute. Old events are pruned once a day.
 """
 
 from __future__ import annotations
@@ -27,6 +28,10 @@ log = logging.getLogger("inkbridge.poller")
 DEBOUNCE_S = 2.0
 MIN_BACKOFF_S = 1.0
 MAX_BACKOFF_S = 300.0
+# After a failed poll, tried again after this long, doubling up to the maximum: whatever woke the poll
+# is used up, and the next timer can be POLL_FALLBACK_S away.
+MIN_RETRY_S = 15.0
+MAX_RETRY_S = 60.0
 # Between the background steps (text indexing, stroke import, transcription), to leave room for
 # everything else.
 STEP_PAUSE_S = 0.2
@@ -93,21 +98,25 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
     else:
         log.info("poller started", extra={"mode": "polling", "poll_every_s": settings.poll_interval_s})
     last_prune = 0.0
+    retry_s = 0.0  # 0: the last poll went through
     try:
         while True:
             connected = listener is not None and listener.connected
             timeout = settings.poll_fallback_s if connected else settings.poll_interval_s
+            if retry_s:
+                timeout = min(timeout, retry_s)
             try:
                 await asyncio.wait_for(wake.wait(), timeout)
                 await asyncio.sleep(debounce_s)
                 trigger = "wake"
             except TimeoutError:
-                trigger = "timer"
+                trigger = "retry" if retry_s else "timer"
             wake.clear()
             try:
                 started = time.monotonic()
                 fetches = getattr(transport, "blob_fetches", 0)
                 events = await bridge.feed.observe()
+                retry_s = 0.0
                 log.info("poll finished", extra={
                     "trigger": trigger,
                     "events": len(events),
@@ -122,7 +131,8 @@ async def run(bridge: InkBridge, settings: Settings, debounce_s: float = DEBOUNC
                     log.info("old events pruned", extra={"count": bridge.prune()})
                     last_prune = time.time()
             except Exception:
-                log.exception("poll failed")
+                retry_s = min(max(retry_s * 2, MIN_RETRY_S), MAX_RETRY_S)
+                log.exception("poll failed", extra={"retry_s": retry_s})
     finally:
         for task in tasks:
             task.cancel()

@@ -6,12 +6,17 @@ import pytest
 from websockets.asyncio.server import serve
 
 from inkbridge.tablet.cloud import (
+    KNOWN,
+    RETRY_AFTER_S,
     CloudError,
     Entry,
     Index,
+    RateLimited,
+    Root,
     crc32c,
     default_notifications_url,
     parse_notification,
+    parse_retry_after,
     sha256,
 )
 from inkbridge.store import SQLiteStore
@@ -331,3 +336,74 @@ async def test_edit_keeps_other_files_and_is_applied_again_after_a_conflict(clou
 
     with pytest.raises(FileNotFoundError):
         await t.edit(u, escape)
+
+
+def test_retry_after_header():
+    assert parse_retry_after("7") == 7.0
+    assert parse_retry_after("Thu, 01 Jan 1970 00:00:00 GMT") == 0.0
+    assert [parse_retry_after(v) for v in (None, "", "soon", "-3")] == [None] * 4
+
+
+async def test_the_rate_limit_is_its_own_error_and_not_retried(cloud, caplog):
+    fake, t = cloud
+    t.retry_delays = (0, 0)
+    fake.serve_root, fake.limit_headers = [False, False], {"Retry-After": "7", "X-Limit": "30"}
+    with pytest.raises(RateLimited, match="try again in 7 s") as e:
+        await t.entries()
+    assert e.value.retry_after == 7 and fake.root_gets == 1
+    [line] = [r for r in caplog.records if r.message == "cloud rate limit"]
+    assert line.retry_after == "7" and line.headers["x-limit"] == "30"
+    fake.limit_headers = {}
+    with pytest.raises(RateLimited) as e:
+        await t.entries()
+    assert e.value.retry_after == RETRY_AFTER_S
+
+
+async def test_what_a_commit_wrote_is_known_without_asking(cloud):
+    fake, t = cloud
+    u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
+    asked = fake.root_gets
+    root, entries = await t.entries(KNOWN)
+    assert root == fake.root and u in entries and fake.root_gets == asked
+    await t.entries()
+    assert fake.root_gets == asked + 1
+
+
+async def test_an_older_root_does_not_replace_a_newer_one(cloud):
+    fake, t = cloud
+    await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
+    new = t._known
+    t._saw(Root("old", new.generation - 1, Index("4", []), new.at - 1))  # asked before the commit, answered after
+    assert t._known is new
+    reset = Root("reset", 1, Index("4", []), new.at + 1)  # asked after it: true, whatever its generation
+    t._saw(reset)
+    assert t._known is reset
+
+
+async def test_a_failed_commit_leaves_the_known_root_alone(cloud):
+    fake, t = cloud
+    u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
+    fake.conflict_next, fake.serve_root = True, [True, False]
+    with pytest.raises(RateLimited):
+        await t.trash(u)
+    root, entries = await t.entries(KNOWN)
+    assert root == fake.root and entries[u][2]["parent"] != "trash"
+
+
+async def test_a_swap_whose_answer_was_lost_is_not_made_twice(cloud):
+    fake, t = cloud
+    u = await t.upload_pdf(sample_pdf(), "Spec", "Inbox")
+    t.retry_delays = (0,)
+    calls = 0
+
+    async def change(index, meta):
+        nonlocal calls
+        calls += 1
+        return {"visibleName": meta["visibleName"] + "+"}, {}
+
+    fake.lose_swap_answer = True
+    await t.edit(u, change)
+    assert calls == 1 and [d.name for d in await t.listed()] == ["Spec+"]
+    fake.conflict_next = True  # refused for real: applied again, on the new root
+    await t.edit(u, change)
+    assert calls == 3 and [d.name for d in await t.listed()] == ["Spec++"]

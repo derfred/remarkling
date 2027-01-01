@@ -18,7 +18,7 @@ from typing import Any
 from ..config import Settings
 from ..errors import BadRequest, Conflict
 from ..store import Doc, Store, now
-from ..tablet.cloud import CloudTransport, Index
+from ..tablet.cloud import KNOWN, CloudTransport, Index
 from ..tablet.library import Library, Node
 from . import addpages, sources
 from .sources import Options, Source
@@ -111,10 +111,21 @@ class Pusher:
             await self._undo_push(doc_id, uuid)
             raise
         log.info("pushed", extra={"doc_id": doc_id, "kind": source.kind})
-        node = await self.library.get(uuid)
-        self.store.ink_version_put(uuid, node.ink_version, node.ink)
+        node = await self._written(uuid)
         where = "/" + "/".join(p for p in folder.split("/") if p)
-        return PushResult(doc_id, title, [f"{where.rstrip('/')}/{part.name}"], part.layout, uuid, node.ink_version)
+        return PushResult(doc_id, title, [f"{where.rstrip('/')}/{part.name}"], part.layout, uuid,
+                          node.ink_version if node else None)
+
+    async def _written(self, uuid: str) -> Node | None:
+        """The document as this push left it, without asking the cloud again. None if that cannot be
+        told: the push went through, and an error now would have the caller send it a second time."""
+        try:
+            node = await self.library.get(uuid, max_age=KNOWN)
+            self.store.ink_version_put(uuid, node.ink_version, node.ink)
+            return node
+        except Exception:
+            log.warning("could not read back what was pushed", extra={"rm_uuid": uuid}, exc_info=True)
+            return None
 
     async def _undo_push(self, doc_id: str, uuid: str | None) -> None:
         """Take a failed push back: trash what reached the tablet, drop the record."""
@@ -165,13 +176,12 @@ class Pusher:
         if areas:
             known = self.store.info_get(u)["areas"] or []
             self.store.info_set(u, areas=known + [{**a, "page": a["page"] + added["had"]} for a in areas])
-        after = await self.library.get(u)
-        self.store.ink_version_put(u, after.ink_version, after.ink)
-        last = after.content.page_count or 0
+        after = await self._written(u)
+        last = (after.content.page_count if after else (node.content.page_count or 0) + added["count"]) or 0
         log.info("pages added", extra={"rm_uuid": u, "pages": added["count"]})
         return PushResult(node.doc_id or u, node.title, [node.path],
                           {**(layout or {}), "added_pages": list(range(last - added["count"] + 1, last + 1))},
-                          u, after.ink_version)
+                          u, after.ink_version if after else None)
 
     def _settled(self, node: Node) -> None:
         age = time.time() - (node.modified or 0)

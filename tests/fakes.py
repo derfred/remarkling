@@ -22,6 +22,10 @@ class FakeCloud:
         self.blobs[self.root] = empty
         self.user_token_calls = 0
         self.conflict_next = False
+        self.root_gets = 0
+        self.serve_root: list[bool] = []  # whether each of the next root requests is served, else 429; then all are
+        self.limit_headers: dict[str, str] = {}
+        self.lose_swap_answer = False  # apply the next root swap, but fail its request
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -30,6 +34,9 @@ class FakeCloud:
             return httpx.Response(200, text=f"user-{self.user_token_calls}")
         assert request.headers["authorization"].startswith("Bearer user-")
         if path == "/sync/v4/root":
+            self.root_gets += 1
+            if self.serve_root and not self.serve_root.pop(0):
+                return httpx.Response(429, json={"message": "Too Many Requests"}, headers=self.limit_headers)
             return httpx.Response(200, json={"hash": self.root, "generation": self.generation, "schemaVersion": 4})
         if path == "/sync/v3/root":
             body = json.loads(request.content)
@@ -38,7 +45,10 @@ class FakeCloud:
                 return httpx.Response(412)
             self.root = body["hash"]
             self.generation += 1
-            return httpx.Response(200, json={"generation": self.generation})
+            if self.lose_swap_answer:
+                self.lose_swap_answer = False
+                raise httpx.ReadTimeout("no answer")
+            return httpx.Response(200, json={"hash": self.root, "generation": self.generation})
         if path.startswith("/sync/v3/files/"):
             h = path.rsplit("/", 1)[1]
             if request.method == "PUT":

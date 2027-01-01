@@ -181,13 +181,15 @@ class Library:
         self._nodes: tuple[str, dict[str, Node]] | None = None
         self._contents: dict[str, Content] = {}  # by .content blob hash
 
-    async def nodes(self) -> dict[str, Node]:
-        """Every document and folder by UUID, the trash included, as of now."""
-        return (await self.snapshot())[1]
+    async def nodes(self, max_age: float = 0.0) -> dict[str, Node]:
+        """Every document and folder by UUID, the trash included, as of now, or as of at most `max_age`
+        seconds ago (`cloud.KNOWN`: the newest state seen, what this bridge wrote included, which
+        costs no request)."""
+        return (await self.snapshot(max_age))[1]
 
-    async def snapshot(self) -> tuple[str, dict[str, Node]]:
+    async def snapshot(self, max_age: float = 0.0) -> tuple[str, dict[str, Node]]:
         """(root hash, nodes)."""
-        root, entries = await self.transport.entries()
+        root, entries = await self.transport.entries(max_age)
         if self._nodes is None or self._nodes[0] != root:
             self._nodes = (root, await self._build(entries))
         doc_ids = self.store.doc_ids()  # pushes change these without a new root
@@ -215,10 +217,11 @@ class Library:
             )
         return out
 
-    async def get(self, ref: str, *, folders: bool = False, trashed: bool = True) -> Node:
-        """The document (or folder, with `folders`) a reference names."""
+    async def get(self, ref: str, *, folders: bool = False, trashed: bool = True,
+                  max_age: float = 0.0) -> Node:
+        """The document (or folder, with `folders`) a reference names; see `nodes` for `max_age`."""
         ref = ref.strip()
-        nodes = await self.nodes()
+        nodes = await self.nodes(max_age)
         if _UUID.fullmatch(ref):
             node = nodes.get(ref.lower())
             if node is None:

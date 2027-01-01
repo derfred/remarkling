@@ -129,6 +129,31 @@ async def test_safety_poll_while_connected():
         await stop(task)
 
 
+async def test_a_failed_poll_is_tried_again_soon(monkeypatch):
+    monkeypatch.setattr(poller, "MIN_RETRY_S", 0.02)
+    monkeypatch.setattr(poller, "MAX_RETRY_S", 0.05)
+    t = NotifyingTransport()
+    bridge = CountingBridge(t)
+    failures = 3
+
+    async def observe():
+        nonlocal failures
+        bridge.polls += 1
+        if failures:
+            failures -= 1
+            raise RuntimeError("429")
+        return []
+
+    bridge.feed.observe = observe
+    task = asyncio.create_task(poller.run(bridge, settings(), debounce_s=0))  # both timers: 60 s
+    try:
+        await wait_until(lambda: bridge.polls == 4)
+        await asyncio.sleep(0.15)
+        assert bridge.polls == 4  # back to the timer once one went through
+    finally:
+        await stop(task)
+
+
 async def test_the_transcriber_runs_after_each_poll(monkeypatch):
     monkeypatch.setattr(poller, "STEP_PAUSE_S", 0.01)
     bridge = CountingBridge(transport=SimpleNamespace(notifications_enabled=False))

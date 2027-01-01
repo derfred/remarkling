@@ -23,7 +23,7 @@ from .reading.transcribe import Transcriber, load_recognizer
 from .reading.transcripts import Transcripts
 from .store import Store, now, open_store
 from .tablet.changes import Feed
-from .tablet.cloud import CloudTransport
+from .tablet.cloud import KNOWN, CloudTransport
 from .tablet.library import Library
 from .tablet.organise import Organiser
 from .tablet.strokes import Strokes
@@ -131,12 +131,12 @@ class InkBridge:
             if not docs:
                 raise
             return {"doc_id": ref, "name": docs[0].title, "on_tablet": False}
-        return self.reader.info(node, await self.library.nodes())
+        return self.reader.info(node, await self.library.nodes(KNOWN))
 
     async def update(self, ref: str, **changes: Any) -> dict[str, Any]:
         """Organiser.update, answered with the document's info."""
         node = await self.organiser.update(ref, **changes)
-        return await self.info(node.uuid)
+        return self.reader.info(node, await self.library.nodes(KNOWN))
 
     async def changes(self, since: int | None = None, *, doc: str | None = None, **options: Any) -> dict[str, Any]:
         uuid = (await self.library.get(doc, folders=True)).uuid if doc else None

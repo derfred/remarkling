@@ -7,7 +7,7 @@ from typing import Any
 
 from ..errors import BadRequest
 from ..store import Store
-from .cloud import CloudTransport, Index, now_ms
+from .cloud import KNOWN, CloudTransport, Index, now_ms
 from .library import Library, Node
 
 
@@ -56,11 +56,11 @@ class Organiser:
             await self.transport.edit(node.uuid, change)
         if info:
             self.store.info_set(node.uuid, **info)
-        return await self.library.get(node.uuid, folders=True)
+        return await self.library.get(node.uuid, folders=True, max_age=KNOWN)
 
     async def _folder(self, node: Node, path: str) -> str:
         parent = await self.transport.ensure_folder(path)
-        nodes = await self.library.nodes()
+        nodes = await self.library.nodes(KNOWN)
         above = parent
         while above in nodes:
             if above == node.uuid:

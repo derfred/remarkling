@@ -111,3 +111,39 @@ def test_extend_the_older_formats():
     with pytest.raises(BadRequest, match="open it"):
         addpages.extend({"pageCount": 1}, 1, None)
     assert json.dumps(new)
+
+
+async def test_pages_are_added_once_when_the_limit_is_reached_after_the_commit(bridge, tablet, cloud_fake, rendered):
+    u = await tablet.upload(rmdoc(paged_pdf(2), [None, None]), "Spec")
+    await tablet.edit(u, **OLD)
+    cloud_fake.serve_root = [True, True, False]  # found, committed, then no more
+    result = await append(bridge, u)
+    assert result.layout["added_pages"] == [3] and result.ink_version
+    cloud_fake.serve_root = []
+    assert (await tablet.content(u))["pageCount"] == 3
+
+
+async def test_pages_are_added_once_when_the_swap_s_answer_is_lost(bridge, tablet, cloud_fake, rendered):
+    u = await tablet.upload(rmdoc(paged_pdf(2), [None, None]), "Spec")
+    await tablet.edit(u, **OLD)
+    bridge.transport.retry_delays = (0,)
+    cloud_fake.lose_swap_answer = True
+    assert (await append(bridge, u)).layout["added_pages"] == [3]
+    assert (await tablet.content(u))["pageCount"] == 3
+
+
+async def test_a_push_that_cannot_be_read_back_still_succeeded(bridge, tablet, rendered, monkeypatch):
+    u = await tablet.upload(rmdoc(paged_pdf(2), [None, None]), "Spec")
+    await tablet.edit(u, **OLD)
+    get = bridge.library.get
+
+    async def fails(ref, **kw):
+        if kw.get("max_age"):
+            raise RuntimeError("gone")
+        return await get(ref, **kw)
+
+    monkeypatch.setattr(bridge.library, "get", fails)
+    result = await append(bridge, u)
+    assert result.layout["added_pages"] == [3] and result.ink_version is None
+    pushed = await bridge.pusher.push("New", pdf=sample_pdf())
+    assert pushed.uuid and pushed.ink_version is None and bridge.store.get(pushed.doc_id).status == "pushed"
