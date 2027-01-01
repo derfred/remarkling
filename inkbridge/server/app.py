@@ -26,6 +26,7 @@ from starlette.staticfiles import StaticFiles
 from . import routes
 from ..config import get_settings
 from ..push import sources
+from ..tablet import staleness
 from ..tablet.cloud import CloudError, RateLimited
 from .explorer import KINDS, CacheSnapshot
 from ..errors import BadRequest, Conflict, NotFound
@@ -95,6 +96,25 @@ async def _handle(request: Request, e: Exception):
     return JSONResponse({"detail": found[1]}, found[0], headers=headers)
 
 
+class StaleHeader:
+    """Answers from an older state than they should be get X-Tablet-As-Of, the time it was current."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def marked(message):
+            if message["type"] == "http.response.start" and (at := staleness.as_of()):
+                message = {**message, "headers": [*message.get("headers", ()), (b"x-tablet-as-of", at.encode())]}
+            await send(message)
+
+        with staleness.watch():
+            await self.app(scope, receive, marked)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_bridge()  # opens (and migrates) the database: a server that cannot use it does not start
@@ -106,6 +126,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     mcp_app = _mcp_app()
     app = FastAPI(title="Ink Bridge", lifespan=lifespan)
+    app.add_middleware(StaleHeader)
 
     for known in (UploadError, ValueError, LookupError, FileNotFoundError, Conflict, CloudError, httpx.TransportError):
         app.add_exception_handler(known, _handle)

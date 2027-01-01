@@ -113,6 +113,18 @@ def test_extend_the_older_formats():
     assert json.dumps(new)
 
 
+async def test_a_change_newer_than_the_remembered_state_is_seen(bridge, tablet, rendered):
+    """The lookup may be some seconds old; whether the document is left alone is judged on the current one."""
+    u = await tablet.upload(rmdoc(paged_pdf(2), [None, None]), "Spec")
+    await tablet.edit(u, **OLD)
+    bridge.transport.root_max_age = 10
+    await bridge.library.get(u)
+    await tablet.ink(u, rm_page([line([(0, 1), (2, 3)])]))
+    with pytest.raises(Conflict, match="may be open"):
+        await append(bridge, u)
+    assert (await tablet.content(u))["pageCount"] == 2
+
+
 async def test_pages_are_added_once_when_the_limit_is_reached_after_the_commit(bridge, tablet, cloud_fake, rendered):
     u = await tablet.upload(rmdoc(paged_pdf(2), [None, None]), "Spec")
     await tablet.edit(u, **OLD)
@@ -132,13 +144,13 @@ async def test_pages_are_added_once_when_the_swap_s_answer_is_lost(bridge, table
     assert (await tablet.content(u))["pageCount"] == 3
 
 
-async def test_a_push_that_cannot_be_read_back_still_succeeded(bridge, tablet, rendered, monkeypatch):
+async def test_a_push_that_cannot_be_read_back_still_succeeded(bridge, tablet, cloud_fake, rendered, monkeypatch):
     u = await tablet.upload(rmdoc(paged_pdf(2), [None, None]), "Spec")
     await tablet.edit(u, **OLD)
-    get = bridge.library.get
+    get, before = bridge.library.get, cloud_fake.generation
 
     async def fails(ref, **kw):
-        if kw.get("max_age"):
+        if cloud_fake.generation > before:
             raise RuntimeError("gone")
         return await get(ref, **kw)
 

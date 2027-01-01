@@ -90,7 +90,8 @@ class Pusher:
             if target.folder or target.replaces or target.context is not None:
                 raise BadRequest("append_to adds to a document: folder, replaces and context do not apply")
             return await self._append(target.append_to, source, options)
-        replaced = await self.library.get(target.replaces) if target.replaces else None
+        replaced = (await self.library.get(target.replaces, max_age=self.library.recent)
+                    if target.replaces else None)
         title = sources.resolve_title(title, source, default_title)
         doc_id = self.store.mint_id()
         part = await source.prepare(doc_id, title, options=options, settings=self.settings)
@@ -138,7 +139,7 @@ class Pusher:
 
     async def _append(self, ref: str, source: Source, options: Options) -> PushResult:
         """Add content as pages at the end of a document."""
-        node = await self.library.get(ref)
+        node = await self.library.get(ref, max_age=self.library.recent)
         self._settled(node)
         if node.content.file_type == "notebook":
             if not isinstance(source, sources.MarkdownSource):
@@ -154,6 +155,8 @@ class Pusher:
         u, added = node.uuid, {}
 
         async def change(index: Index, meta: dict):
+            if not added:  # the lookup above may be some seconds old; what the tablet writes from here on is kept
+                self._settled(await self.library.get(u, max_age=KNOWN))
             files = {e.id.removeprefix(u): e for e in index.entries}
             content = json.loads(await self.transport.get_blob(files[".content"].hash, files[".content"].id))
             out: dict[str, bytes] = {}

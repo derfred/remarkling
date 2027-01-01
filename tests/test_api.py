@@ -221,8 +221,10 @@ async def test_the_cloud_s_rate_limit_is_a_429_and_nothing_was_written(client, t
     pushed = (await client.post("/api/docs", json={"pdf_base64": _b64(sample_pdf()), "title": "Spec"})).json()
     url = f"/api/docs/{pushed['doc_id']}"
     cloud_fake.limit_headers = {"Retry-After": "4"}
+    known, client.bridge.transport._known = client.bridge.transport._known, None
     cloud_fake.serve_root = [False]
-    r = await client.get(url)
+    r = await client.get(url)  # with no older state to read from
+    client.bridge.transport._known = known
     assert r.status_code == 429 and r.headers["retry-after"] == "4" and "reMarkable cloud" in r.json()["detail"]
     for served in ([False], [True, False]):  # finding the folder, then committing
         cloud_fake.serve_root = list(served)
@@ -230,6 +232,22 @@ async def test_the_cloud_s_rate_limit_is_a_429_and_nothing_was_written(client, t
         assert r.status_code == 429 and [d.name for d in await tablet.t.listed()] == [f"Spec · {pushed['doc_id']}"]
     cloud_fake.serve_root = [True, True, False]  # the limit reached only after the commit
     assert (await client.post("/api/docs", json={"pdf_base64": _b64(sample_pdf()), "title": "Other"})).status_code == 200
+
+
+async def test_reading_goes_on_while_the_cloud_refuses(client, cloud_fake):
+    doc = {"pdf_base64": _b64(sample_pdf()), "title": "Spec"}
+    url = f"/api/docs/{(await client.post('/api/docs', json=doc)).json()['doc_id']}"
+    r = await client.get(url)
+    assert "stale" not in r.json() and "x-tablet-as-of" not in r.headers
+    cloud_fake.serve_root, asked = [False] * 50, cloud_fake.root_gets
+    for path in ("", "/text", "/ink", "/strokes", "/pages", "/transcripts"):
+        r = await client.get(url + path)
+        stale = r.json()["stale"]
+        assert r.status_code == 200 and "rate limit" in stale["why"] and r.headers["x-tablet-as-of"] == stale["as_of"]
+    assert (await client.get("/api/docs")).json()["stale"]
+    assert (await client.get(url + "/pages/1.png")).headers["x-tablet-as-of"]
+    assert cloud_fake.root_gets == asked + 1  # refused once, it is left alone for a while
+    assert (await client.patch(url, json={"name": "New"})).status_code == 429  # a write does not go by it
 
 
 async def test_root_requests_per_call(client, cloud_fake):

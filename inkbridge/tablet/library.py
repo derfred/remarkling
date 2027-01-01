@@ -179,16 +179,28 @@ class Library:
     def __init__(self, transport: CloudTransport, store: Store):
         self.transport, self.store = transport, store
         self._nodes: tuple[str, dict[str, Node]] | None = None
+        self._feed_root: str | None = None  # where the change feed was at the last lookup
         self._contents: dict[str, Content] = {}  # by .content blob hash
 
-    async def nodes(self, max_age: float = 0.0) -> dict[str, Node]:
-        """Every document and folder by UUID, the trash included, as of now, or as of at most `max_age`
-        seconds ago (`cloud.KNOWN`: the newest state seen, what this bridge wrote included, which
-        costs no request)."""
+    @property
+    def recent(self) -> float:
+        """The `max_age` to look up a document with that will be written to: what reading makes do
+        with, but not the older state it falls back on. The commit asks for the current root itself."""
+        return self.transport.root_max_age
+
+    async def nodes(self, max_age: float | None = None) -> dict[str, Node]:
+        """Every document and folder by UUID, the trash included.
+
+        As it was a few seconds ago at most, but never from before what the change feed has reported.
+        With `max_age`, at most so many seconds ago; `cloud.KNOWN` is the newest state seen, with
+        everything this bridge wrote, and costs no request. See CloudTransport.root."""
         return (await self.snapshot(max_age))[1]
 
-    async def snapshot(self, max_age: float = 0.0) -> tuple[str, dict[str, Node]]:
-        """(root hash, nodes)."""
+    async def snapshot(self, max_age: float | None = None) -> tuple[str, dict[str, Node]]:
+        """(root hash, nodes); see `nodes`."""
+        if (feed_root := self.store.feed_root()) != self._feed_root:
+            self._feed_root = feed_root
+            self.transport.recorded(feed_root)
         root, entries = await self.transport.entries(max_age)
         if self._nodes is None or self._nodes[0] != root:
             self._nodes = (root, await self._build(entries))
@@ -218,7 +230,7 @@ class Library:
         return out
 
     async def get(self, ref: str, *, folders: bool = False, trashed: bool = True,
-                  max_age: float = 0.0) -> Node:
+                  max_age: float | None = None) -> Node:
         """The document (or folder, with `folders`) a reference names; see `nodes` for `max_age`."""
         ref = ref.strip()
         nodes = await self.nodes(max_age)

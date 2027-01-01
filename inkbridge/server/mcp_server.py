@@ -22,6 +22,7 @@ from mcp.types import ToolAnnotations
 from ..config import get_settings
 from ..tablet.cloud import CloudError
 from ..errors import BadRequest, Conflict, NotFound
+from ..tablet import staleness
 from ..tablet.library import parse_time
 from ..push.pusher import Target
 from ..bridge import get_bridge
@@ -61,7 +62,8 @@ def tool(annotations: ToolAnnotations):
         @functools.wraps(fn)
         async def run(*args, **kw):
             try:
-                return await fn(*args, **kw)
+                with staleness.watch():
+                    return _marked(await fn(*args, **kw))
             except (BadRequest, Conflict, NotFound, PushError, PageNotFound, FileNotFoundError) as e:
                 raise ToolError(str(e)) from e
             except (CloudError, httpx.TransportError) as e:
@@ -71,6 +73,15 @@ def tool(annotations: ToolAnnotations):
         return fn
 
     return register
+
+
+def _marked(out: Any) -> Any:
+    """A tool's answer, saying so if it is from an older state than it should be."""
+    if isinstance(out, dict):
+        return staleness.marked(out)
+    if isinstance(out, list) and (at := staleness.as_of()):
+        return [*out, f"This is the tablet as of {at}: {staleness.WHY}."]
+    return out
 
 
 def _json(value: Any) -> str:
